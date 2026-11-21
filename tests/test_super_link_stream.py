@@ -20,7 +20,7 @@ from server import store
 from server.config import get_config
 from server.deps import get_current_user
 from server.routes import super_link as routes
-from server.super_link import events, management, output, service, stream
+from server.super_link import events, management, observability, output, service, stream
 from server.super_link import models as sl
 from tests.test_super_link import make_run, published
 from tests.test_super_link_runtime import case as case
@@ -806,6 +806,7 @@ async def test_hub_does_not_cache_unsubscribed_spaces(case):
 
 async def test_sse_response_releases_when_send_blocks(seeded, monkeypatch):
     sessions, uid, pair, _running, _message = seeded
+    observability.reset()
     hub = stream.SpaceHintHub(listen=False, poll=False)
     monkeypatch.setattr(stream, "HUB", hub)
     cfg = get_config()
@@ -817,14 +818,20 @@ async def test_sse_response_releases_when_send_blocks(seeded, monkeypatch):
 
     head = await _head(sessions, pair.space_id)
     lease = await stream.acquire_connection(uid)
+    close_state = stream.CloseState()
     body = stream.event_stream(
         user_id=uid,
         space_id=pair.space_id,
         after=events.format_cursor(pair.space_id, head.stream_epoch, 0),
         lease=lease,
+        close_state=close_state,
     )
     response = routes.SSEStreamingResponse(
-        body, media_type="text/event-stream", send_timeout=5.0, max_age=0.1
+        body,
+        media_type="text/event-stream",
+        send_timeout=5.0,
+        max_age=0.1,
+        close_state=close_state,
     )
     blocked = asyncio.Event()
 
@@ -839,6 +846,13 @@ async def test_sse_response_releases_when_send_blocks(seeded, monkeypatch):
     assert time.monotonic() - started < 1.5
     assert await stream.LIMITER.count(uid) == 0
     assert not hub._subs
+    counters = observability.snapshot()["sse"]
+    assert counters["opened"] == 1
+    assert counters["closed"] == 1
+    # Producer timeout and response deadline may race for the same close;
+    # exactly one cause is recorded either way.
+    assert counters["max_age_closed"] + counters["slow_closed"] == 1
+    assert counters["active_total"] == 0
 
 
 async def test_runs_page_continues_with_default_timestamps(client, seeded):
@@ -905,6 +919,7 @@ async def test_list_cursor_precedes_the_page(client, seeded, monkeypatch):
 
 async def test_sse_response_releases_when_read_hangs(seeded, monkeypatch):
     sessions, uid, pair, _running, _message = seeded
+    observability.reset()
     hub = stream.SpaceHintHub(listen=False, poll=False)
     monkeypatch.setattr(stream, "HUB", hub)
     cfg = get_config()
@@ -920,14 +935,20 @@ async def test_sse_response_releases_when_read_hangs(seeded, monkeypatch):
     monkeypatch.setattr(events, "read_events", hanging_read)
     head = await _head(sessions, pair.space_id)
     lease = await stream.acquire_connection(uid)
+    close_state = stream.CloseState()
     body = stream.event_stream(
         user_id=uid,
         space_id=pair.space_id,
         after=events.format_cursor(pair.space_id, head.stream_epoch, 0),
         lease=lease,
+        close_state=close_state,
     )
     response = routes.SSEStreamingResponse(
-        body, media_type="text/event-stream", send_timeout=5.0, max_age=0.1
+        body,
+        media_type="text/event-stream",
+        send_timeout=5.0,
+        max_age=0.1,
+        close_state=close_state,
     )
 
     async def send(message):
@@ -938,6 +959,44 @@ async def test_sse_response_releases_when_read_hangs(seeded, monkeypatch):
     assert time.monotonic() - started < 1.5
     assert await stream.LIMITER.count(uid) == 0
     assert not hub._subs
+    # The producer never reaches its own guard while the database read hangs;
+    # the response-level deadline must still be recorded as a max-age close.
+    counters = observability.snapshot()["sse"]
+    assert counters["opened"] == 1
+    assert counters["closed"] == 1
+    assert counters["max_age_closed"] == 1
+    assert counters["slow_closed"] == 0
+    assert counters["active_total"] == 0
+
+
+async def test_response_deadline_counts_when_body_teardown_has_no_cause():
+    """A cancelled body cannot report why; the response layer must count it."""
+    observability.reset()
+    close_state = stream.CloseState()
+    never = asyncio.Event()
+
+    async def body():
+        await never.wait()
+        yield "data: never\n\n"  # pragma: no cover
+
+    response = routes.SSEStreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        send_timeout=5.0,
+        max_age=0.05,
+        close_state=close_state,
+    )
+
+    async def send(message):
+        return
+
+    await asyncio.wait_for(response.stream_response(send), 2)
+    counters = observability.snapshot()["sse"]
+    assert counters["max_age_closed"] == 1
+    assert counters["slow_closed"] == 0
+    # A second teardown observation must not double count.
+    close_state.count()
+    assert observability.snapshot()["sse"]["max_age_closed"] == 1
 
 
 async def test_disabled_feature_returns_404_without_starting_hub(
@@ -993,7 +1052,7 @@ async def test_stream_forwards_previews_without_a_cursor(seeded, monkeypatch):
         await asyncio.sleep(0.05)
         preview_hub.publish(
             pair.team_session_id,
-            running.run_id,
+            running.run_id.hex,
             {
                 "type": "assistant_delta",
                 "turn": 2,
@@ -1030,7 +1089,7 @@ async def test_stream_forwards_previews_without_a_cursor(seeded, monkeypatch):
 
         preview_hub.publish(
             pair.team_session_id,
-            running.run_id,
+            running.run_id.hex,
             {"type": "run_completed", "turn": 3, "final_answer": "full report"},
         )
         third = await asyncio.wait_for(anext(generator), 2)
@@ -1038,6 +1097,7 @@ async def test_stream_forwards_previews_without_a_cursor(seeded, monkeypatch):
         assert event == stream.PREVIEW_EVENT
         assert terminal["kind"] == "terminal"
         assert terminal["status"] == "completed"
+        assert terminal["run_id"] == str(running.run_id)
         assert "final_answer" not in terminal
     finally:
         await generator.aclose()
@@ -1074,7 +1134,7 @@ async def test_stream_sends_reset_before_the_next_preview(seeded, monkeypatch):
         for index in range(3):
             preview_hub.publish(
                 pair.team_session_id,
-                running.run_id,
+                running.run_id.hex,
                 {
                     "type": "assistant_delta",
                     "turn": 1,
@@ -1092,7 +1152,7 @@ async def test_stream_sends_reset_before_the_next_preview(seeded, monkeypatch):
 
         preview_hub.publish(
             pair.team_session_id,
-            running.run_id,
+            running.run_id.hex,
             {
                 "type": "assistant_delta",
                 "turn": 1,
@@ -1147,7 +1207,7 @@ async def test_stream_hides_previews_from_other_participant_sessions(
         )
         preview_hub.publish(
             pair.team_session_id,
-            running.run_id,
+            running.run_id.hex,
             {
                 "type": "assistant_delta",
                 "turn": 1,

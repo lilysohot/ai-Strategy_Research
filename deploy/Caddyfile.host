@@ -1,0 +1,48 @@
+# Host-front Caddy config for the T07 release window.
+#
+# The docker-oriented deploy/Caddyfile assumes the `api:8000` service name and a
+# read-only /srv/web mount. On this host the API and the built bundle are local,
+# so this variant proxies to 127.0.0.1:8000 and serves web/dist directly.
+# This file is HTTP-only on :8080; SITE_ADDRESS does not change it. Production
+# TLS requires replacing the literal site address, removing auto_https off,
+# and arranging DNS plus the ACME listener/port permissions before deployment.
+
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	# SSE must stay uncompressed: the gzip writer buffers small writes and would
+	# deliver preview frames and heartbeats in batches instead of streaming.
+	@not_sse not path /api/runs/*/events /api/super-link/spaces/*/events /api/business/events/stream
+	encode @not_sse gzip zstd
+
+	log {
+		output stdout
+		format console
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+			transport http {
+				read_timeout 7200s
+				write_timeout 7200s
+			}
+		}
+		header X-Accel-Buffering "no"
+		header Cache-Control "no-store"
+	}
+
+	handle {
+		root * /home/administrator/FrontierAgent/web/dist
+
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		header Cache-Control "no-cache"
+
+		try_files {path} /index.html
+		file_server
+	}
+}

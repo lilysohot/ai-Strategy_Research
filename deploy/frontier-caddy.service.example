@@ -1,0 +1,19 @@
+# User service template for the HTTP-only host deployment. Not installed by default.
+[Unit]
+Description=FrontierAgent Caddy host gateway
+After=network-online.target frontier-api.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/home/administrator/FrontierAgent
+ExecStartPre=/home/administrator/bin/caddy validate --config /home/administrator/FrontierAgent/deploy/Caddyfile.host --adapter caddyfile
+ExecStart=/home/administrator/bin/caddy run --config /home/administrator/FrontierAgent/deploy/Caddyfile.host --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

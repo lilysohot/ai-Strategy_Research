@@ -26,6 +26,7 @@ from server.super_link.coordination import (
     accept_feedback,
     inspect_delivery,
 )
+from server.super_link.process_witness import group_is_gone
 from server.super_link.runtime import finalize
 from server.super_link.transport import Delivery
 
@@ -76,6 +77,112 @@ async def model_inspection(owner_id: uuid.UUID, envelope: dict) -> Inspection:
             ],
         )
     return Inspection.model_validate_json(response.choices[0].message.content or "")
+
+
+_CONVERGE_PAGE_SIZE = 50
+
+
+async def _converge_finalization(run_id: uuid.UUID, session_id: uuid.UUID) -> None:
+    async with store.get_sessionmaker().begin() as session:
+        row = await session.get(sl.SuperLinkFinalization, run_id, with_for_update=True)
+        if row is None or row.state != "executing" or row.worker_exited_at is not None:
+            return
+        verified = bool(row.process_identity) and await asyncio.to_thread(
+            group_is_gone, row.process_identity
+        )
+        if not verified:
+            if row.error_code == "worker_exit_unverified":
+                return
+            row.error_code = "worker_exit_unverified"
+            await events.stage_for_session(
+                session,
+                session_id,
+                type="sl.finalization.changed",
+                change_key=f"finalization:{run_id}:converge:blocked",
+                data={
+                    "state": row.state,
+                    "worker_exited": False,
+                    "exit_code": row.exit_code,
+                    "error_code": row.error_code,
+                    "recovery_attempts": row.recovery_attempts,
+                },
+                invalidate=("runs", "deliveries", "actions"),
+                source_kind="run",
+                source_id=str(run_id),
+                run_id=run_id,
+            )
+            await events.seal_changes(session)
+            return
+        row.state, row.error_code, row.retry_at = (
+            "failed",
+            "worker_exit_unobserved",
+            None,
+        )
+        await events.stage_for_session(
+            session,
+            session_id,
+            type="sl.finalization.changed",
+            change_key=f"finalization:{run_id}:converge:failed",
+            data={
+                "state": row.state,
+                "worker_exited": False,
+                "exit_code": row.exit_code,
+                "error_code": row.error_code,
+                "recovery_attempts": row.recovery_attempts,
+            },
+            invalidate=("runs", "deliveries", "actions"),
+            source_kind="run",
+            source_id=str(run_id),
+            run_id=run_id,
+        )
+        await events.seal_changes(session)
+
+
+async def converge_orphan_finalizations() -> None:
+    """Release a stranded FIFO only after the recorded worker group is gone.
+
+    A missing exit witness is never treated as success: the finalization is
+    failed, so registered deliveries stay unpublished. When the worker is still
+    visible or its identity cannot be verified, the row stays executing and
+    carries an actionable reason instead of blocking silently.
+
+    Each pass sweeps every eligible row with a keyset cursor on ``run_id``. A
+    blocked row therefore cannot occupy the window for later rows: the cursor
+    moves past it and the next pass re-examines it, so convergence is reachable
+    for every stranded finalization regardless of how many rows stay blocked.
+    """
+    after: uuid.UUID | None = None
+    while True:
+        statement = (
+            select(
+                sl.SuperLinkFinalization.run_id,
+                store.Run.session_id,
+            )
+            .join(
+                store.Run,
+                store.Run.id == sl.SuperLinkFinalization.run_id,
+            )
+            .where(sl.SuperLinkFinalization.state == "executing")
+            .where(sl.SuperLinkFinalization.worker_exited_at.is_(None))
+            .where(store.Run.status.not_in(["queued", "running"]))
+        )
+        if after is not None:
+            statement = statement.where(sl.SuperLinkFinalization.run_id > after)
+        async with store.get_sessionmaker()() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        statement.order_by(sl.SuperLinkFinalization.run_id).limit(
+                            _CONVERGE_PAGE_SIZE
+                        )
+                    )
+                ).all()
+            )
+        for run_id, session_id in rows:
+            await _converge_finalization(run_id, session_id)
+        if len(rows) < _CONVERGE_PAGE_SIZE:
+            return
+        after = rows[-1][0]
 
 
 async def recover_finalizations(orch: Orchestrator) -> None:
@@ -434,6 +541,7 @@ async def coordination_loop(orch: Orchestrator) -> None:
         async with asyncio.TaskGroup() as tasks:
             for operation in (
                 lambda: reconcile_stops(orch),
+                converge_orphan_finalizations,
                 lambda: recover_finalizations(orch),
                 delivery.relay,
                 delivery.consume,

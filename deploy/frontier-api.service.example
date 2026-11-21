@@ -1,0 +1,21 @@
+# User service template. Do not start while the unmanaged API is running.
+# Drain active Runs and stop the old API before installing/enabling this unit.
+# Migrations are a separate release step; this unit never migrates the database.
+[Unit]
+Description=FrontierAgent Web API (single owner)
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=/home/administrator/FrontierAgent
+ExecStart=/home/administrator/FrontierAgent/.venv/bin/uvicorn server.app:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 10
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

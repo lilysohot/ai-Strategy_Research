@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 / 日期 | v1.0 · 2026-11-21 |
-| 状态 | 已执行并收口（2026-11-21）：A03/A04/A07/A09 通过，A05 部分覆盖，A10 代理 blocked；证据与限制见计划 §20.12 |
+| 版本 / 日期 | v1.10 · 2026-11-21（T06 复核通过；重启自动收敛与批量扫描饥饿修复及回归；P2 第二实例/断线判定指令修正；容器记录改 `.txt`） |
+| 状态 | 补验证据已补齐，T06 已复核通过（2026-11-21）：A05 刷新重连/同页断网/慢客户端/Redis/API 重启/连接配额、A03/A04/A07、A09 审批工具轨迹/Team/停止/连续性、模型错误注入来源、A10 Caddy 2.11.9 均有持久原始证据并通过；Caddy SSE 压缩缺陷已修复。原阻塞项——运行中途 SIGKILL 后 finalization 停在 `executing` 永久阻塞同会话后续 Run——已修复并复跑通过（重启健康后 0.243s 收敛、后续 Run 2.127s 启动、dispatch attempt=1、无重复 Run/派发），证据 `evidence/2026-11-21-restart-auto-recovery/`。复核发现的批量扫描饥饿（固定 `run_id` 排序 `LIMIT 50` 饿死第 51 条）已改为 keyset 游标分页并补回归，证据 `evidence/2026-11-21-converge-sweep-fix/`。SSE 保持关闭；第二 API 属首版不支持范围，作为单 API 发布门槛。 |
 | 上游依据 | [建设计划 §20.2/§20.4/§20.5](../../plan/super-link-communication-foundation.md#202-执行任务及依赖)；[技术框架 §11.6—§11.9](../../design/super-link-technical-design.md#116-运行输出与持久事实的区别)；[T05 规格 §10](../super-link-sse-t05/spec.md#10-退出条件与移交) |
 | 前置 | SSE-T01—T05 已复核收口（T05：2026-11-21） |
 | 范围 | 真实浏览器、反向代理、真实 Worker、隔离 PG/Redis、故障注入、观测指标与普通模式回归；不含 T07 发布启用 |
@@ -48,9 +48,9 @@
 | Redis | 专用容器 `127.0.0.1:16379`，逻辑库 15 | 不停止、不写入共享的 `frontier-monitor-redis`（6379）；只清理 `super-link:t06` 前缀 |
 | API | `127.0.0.1:18000` | 独立进程与临时 `SERVER_RUNS_ROOT`；不重启或干扰现有 8000/5173/4174 进程 |
 | 脚本模型 | 不使用；沿用 `.env` 中的真实端点 | 只验证流协议与运行生命周期；内容质量、成本和延迟不纳入验收 |
-| 前端 | Vite 开发服务 `127.0.0.1:15173`，`VITE_API_PROXY=http://127.0.0.1:18000` | 当前无代理可用，先直连 API；A10 代理场景按 §2.3 处理 |
-| 反向代理 | 待解决（Caddy 镜像未拉取成功） | 若无法提供 Caddy/nginx 镜像，A10 标记 `blocked`，不声称代理链路通过 |
-| 浏览器 | 内置浏览器工具 | 仅访问上述隔离端口；登录隔离库中新建的测试用户 |
+| 前端 | 生产构建 `web/dist` 由 nginx 18080 静态服务（A10）；Vite 开发服务 `127.0.0.1:15173` 仅用于直连场景 | Vite dev proxy 不传播 SSE 上游关闭，A10 停止/重连改用 nginx 同源拓扑 |
+| 反向代理 | nginx 1.31.9，监听 `127.0.0.1:18080`，静态 SPA + `/api/` → API 18000 | 代理配置归档在 `evidence/2026-11-21-a10-proxy/nginx.conf`；未用自写代理冒充 |
+| 浏览器 | Playwright Chromium headless（`chromium_headless_shell-1248`，本地依赖解包） | 仅访问上述隔离端口；登录隔离库中新建的测试用户 |
 
 启动 API 的关键覆盖项：
 
@@ -85,15 +85,24 @@ SERVER_AUTO_ENABLED=false
 
 执行结论：
 
-- 本机未安装 nginx/caddy 二进制；`caddy:2-alpine` 镜像本地不存在，拉取失败。
-  A10 代理场景标记 `blocked`，直连 API 的其他场景已执行；未用简化代理冒充
-  Caddy/nginx，代理缓冲/压缩留给 T07 前补跑。
+- 已取得真实 nginx 1.31.9（从镜像根文件系统解包运行），在 18080 直接服务
+  `web/dist` 并代理 `/api/` 到 18000，完成 A10 核心场景：响应头、SSE 不压缩、
+  预览增量、15s 心跳节拍、API 停止时 502/页面断连、重启后自动重连并从游标补读、
+  无重复 Run、最终归档。证据见 `evidence/2026-11-21-a10-proxy/`。
+- gzip 压缩 `text/event-stream` 时 nginx 不传播上游 EOF，浏览器无法感知 API 停止；
+  该缺陷单独归档在 `gzip-incremental-attempt/`，当前配置排除 SSE 压缩。
+- 第二 API 实例不在首版支持范围，作为单 API 发布门槛；上述历史 nginx 记录当时记
+  `partial`，已由 Caddy 2.11.9 复跑取代（见 §8.1 第 1 项）。
 
-### 2.3 代理不可用时的处理
+### 2.3 代理限制与处理
 
-- 保留响应头、心跳和直连增量证据，但不把它们等同于真实代理验收。
-- 不自行编写简化代理冒充 Caddy/nginx；如用户后续提供镜像或代理，再补跑 A10。
-- 报告中明确“代理缓冲/压缩未验证”，作为 T07 前的残留风险。
+- 不自行编写简化代理冒充 Caddy/nginx；A10 使用真实 nginx 1.31.9 与 Caddy 2.11.9，配置与日志随证据归档。
+- Vite 15173 不传播 SSE 上游关闭，开发链路不用于停止/重连验收；该限制归档在
+  `vite-close-test/`。
+- Caddy 站点级 `encode` 会压缩 SSE；gzip 客户端实测首字节延迟 8.43s、预览帧成批到达
+  且无心跳。`deploy/Caddyfile` 已按 `/api/runs/*/events`、`/api/super-link/spaces/*/events`、
+  `/api/business/events/stream` 排除压缩，复跑通过；nginx 的 gzip+SSE EOF 作为代理特定
+  历史缺陷保留。T07 部署约束仍需写明 SSE 不压缩或代理冲刷压缩尾块。
 
 ## 3. 观测指标与诊断接口
 
@@ -138,6 +147,9 @@ T01 要求把事件积压监测纳入 T06；T03/T05 已有连接与预览上限�
 计数接入点：
 
 - `stream.event_stream()`：获取/释放连接、配额拒绝、慢连接关闭、权限撤销、寿命关闭。
+- 关闭原因由连接级 `CloseState` 记录，首个原因生效；`CloseState.count` 幂等，生成器
+  与响应层 teardown 都可补记，生产者超时、响应层寿命超时和权限撤销不会对同一连接
+  重复计数。
 - `stream._produce_previews()`：预览帧发送、reset 发送、入队失败丢弃。
 - `events.EventNotifier.publish_once()`：成功批次与异常。
 
@@ -176,6 +188,7 @@ T01 要求把事件积压监测纳入 T06；T03/T05 已有连接与预览上限�
 | SSE 断开 | 浏览器断网/刷新，运行继续 | 重连获得新 `output_epoch`；预览清空并以归档补齐；运行不失败 |
 | Redis 中断 | 停止 16379 容器，运行提交事件与控制 | 业务事实仍落库；通知延迟；诊断显示未通知积压；恢复后补发 |
 | API 重启 | 运行结束后重启 API | 快照/归档可读；预览消失；无重复 Run、无重复工具执行 |
+| 运行中途 API 重启 | 运行中 SIGKILL API 后重启 | 启动恢复把 Run 标为 `failed`；仅在确认 Worker 进程组消失后把 finalization 收敛为 `failed`（`worker_exit_unobserved`）并释放 FIFO；Worker 仍存活或身份无法确认时保持阻断并给出 `worker_exit_unverified`；后续 Run 正常启动，不重复派发、不发布中断运行的交付 |
 | 模型错误 | 单独启动指向不可达本地端点的 API/Worker | 页面显示运行失败（业务故障），不是连接断开；事实可补读 |
 
 ### 4.4 A07 跨用户、跨空间与令牌失效
@@ -198,16 +211,32 @@ T01 要求把事件积压监测纳入 T06；T03/T05 已有连接与预览上限�
 
 ### 4.6 A10 代理与实例路由
 
-1. 浏览器经 `15173 → Caddy 18080 → API 18000` 打开空间并建流。
-2. 验证响应头含 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`；Caddy 使用
-   `flush_interval -1` 且启用 gzip/zstd 时，15 秒心跳与预览帧仍按增量到达。
-3. 停止 API：浏览器显示连接中断/重连提示，不把运行标为失败；Caddy 返回 5xx 或断开。
+1. 浏览器经 `15173 → Caddy 18081 → API 18000` 打开空间并建流。
+2. 验证响应头含 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`；Caddy 启用
+   gzip/zstd 但对三条流式路径排除压缩时，15 秒心跳与预览帧仍按增量到达（站点级压缩
+   SSE 的缺陷见 §2.3）。
+3. 停止 API：浏览器显示连接中断/重连提示，不因断线自行推断运行失败；实际 Run 终态
+   以持久化结果为准（Worker 被终止时运行可能真实失败）；Caddy 返回 5xx 或断开。
 4. 重启 API：页面重连、重新快照并补读；不重复执行。
-5. 第二个 API 实例：只在 Super-link 关闭或只读方式下验证事实/归档可见。首版不支持
-   多实例同时启用；若缺少所有权锁，记录为发布约束，不能标为多实例通过。
+5. 第二个 API 实例：不得通过“关闭 Super-link 后对同一业务库启动第二实例”来验证——
+   启动孤儿回收与 Super-link 开关无关，第二实例会把首实例活跃 Run 写成
+   `failed/stopped`。改用隔离库或不执行 lifespan 恢复的只读工具核对事实/归档。
+   首版不支持多实例同时启用；若缺少所有权锁，记录为发布约束，不能标为多实例通过。
 
-当前代理不可用：先完成直连 API 的第 3—5 项；第 1—2 项标记 `blocked`，待提供
-Caddy/nginx 后补跑。
+执行状态（2026-11-21，Caddy）：第 1—4 项已用真实 Caddy 2.11.9 容器（18081）复跑。
+Caddy 用部署 `deploy/Caddyfile`，仅把站点地址改为 `:80`、上游 `api:8000` 改为
+`host.docker.internal:18000`。原始 socket 与真实浏览器均验证：SPA 由 Caddy 服务、
+`/api` 可达；SSE 200 `text/event-stream`、无 `content-encoding`、`Cache-Control:
+no-store, no-cache`、`Via: 1.1 Caddy`；Run 完成，809 个预览帧跨 23,280ms、首个预览早于
+终态；观察窗 2 个心跳；SIGKILL API 后直连关闭、代理 502、已建立 SSE 在 0.512s 内 EOF；
+重启后 200 重连并从游标补读 probe `seq=34`，无重复 Run；浏览器冒烟无 pageerror
+（`evidence/2026-11-21-a10-caddy/`）。
+修复前同一链路确认缺陷：站点级 `encode gzip zstd` 压缩 SSE 时，首字节在 8.43s 后才到达，
+103 个预览帧在 0ms 内成批读出，40s 观察窗 0 心跳；修复为按三条 SSE 路径排除压缩
+（`attempt-gzip-buffered/` 保留修复前证据）。
+历史 nginx 1.31.9 证据（`evidence/2026-11-21-a10-proxy/`）保留；其 gzip+SSE EOF 缺陷
+是 nginx 特定路径，修复后的 Caddy 不再复现。第 5 项第二 API 不在首版支持范围，作为
+单 API 发布门槛，不计入 A10 通过项。
 
 ## 5. 故障判定与降级
 
@@ -230,6 +259,10 @@ Caddy/nginx 后补跑。
 - 预期/实际：可观察结果，不用“应该”描述代替。
 - 结果：`pass` / `fail` / `blocked`，附失败原因或阻断条件。
 - 限制：未覆盖的浏览器、代理、实例或模型组合。
+
+原始证据（JSON、日志、截图与命令输出）统一归档在
+`docs/spec/super-link-sse-t06/evidence/` 并随仓库提交；`/tmp`、临时 runs 根和容器内
+文件不作为可复核证据。
 
 判定规则：
 
@@ -271,23 +304,66 @@ cd web && npm test && npm run typecheck && npm run build
 - 真实模型 + 真实 Worker：Single 跑通分片、思考（如端点返回）、工具、终态与归档替换；
   Team 至少一次多成员输出，记录成员归属与交错顺序。模型失败通过独立启动的不可达
   端点注入，不修改正常运行的 API 配置。
-- 浏览器：A03、A04、A05 断线；A10 代理若仍无可用代理则标记 `blocked`。每个场景保留
-  页面状态与接口/诊断响应。
-- 故障注入：Redis 停止/恢复、API 重启、慢客户端、令牌失效。
+- 浏览器：A03、A04、A05 断线；A10 已用真实 Caddy 2.11.9（部署 Caddyfile）与历史 nginx
+  1.31.9 执行核心场景。每个场景保留页面状态与接口/诊断响应。
+- 故障注入：Redis 停止/恢复、API 重启、慢客户端、连接配额、令牌失效。
 - 普通模式：single、team、审批、停止、连续性各一次。
 
 不执行 T07 的业务库迁移、备份恢复或正式启用。
 
 ## 8. 退出条件与移交
 
-T06 完成需同时满足：
+T06 收口需同时满足：
 
-- 计划 §20.4 中 T06 负责场景有 `pass` 或明确的 `blocked` 证据；
+- 计划 §20.4 中 T06 负责场景有可复核的 `pass` 或明确的 `blocked` 证据，且证据已按
+  §6 持久归档；
 - 连接/发布/积压指标可读，且慢客户端与超限连接有界；
 - 运行展示故障与业务执行故障可区分；
 - 普通 single/team、审批、停止和连续性回归通过；
 - 真实浏览器、代理与 Worker 链路至少各有一组成功证据；
 - 未支持边界（多实例、离线监控、研究质量）明确记录，未被标记为通过。
+
+T06 补录完成后曾因重启中断恢复缺陷记 `partial`；该缺陷已修复并复跑通过。复核又发现
+批量收敛扫描的窗口饥饿，已改为 keyset 游标分页并补回归。T06 已于 2026-11-21 复核通过；
+第二 API 属首版不支持范围，作为单 API 发布门槛；SSE 仍保持关闭。
+
+### 8.1 T07 启用前补验门槛
+
+以下项目必须在 T07 正式启用前保持成立；未复核确认前不得宣称 T06 通过或 SSE 可启用：
+
+1. **A10 代理链路**：已用真实 Caddy 2.11.9 容器（18081，部署 `deploy/Caddyfile`，仅改站点
+   地址与上游）执行 §4.6 第 1—4 项：SPA/`/api` 可达、SSE 200 未压缩、809 预览帧跨
+   23.28s、2 心跳、SIGKILL 后 0.512s EOF 与代理 502、重启后游标补读 probe、无重复 Run；
+   浏览器冒烟通过（`evidence/2026-11-21-a10-caddy/`）。修复前站点级 gzip 压缩 SSE 会
+   缓冲预览/心跳，证据保存在 `attempt-gzip-buffered/`；`deploy/Caddyfile` 已按三条 SSE
+   路径排除压缩。历史 nginx 1.31.9 证据保留，其 gzip+SSE EOF 为 nginx 特定缺陷。
+   第二 API 属首版不支持范围，不计入 A10 通过项。
+2. **A05 浏览器断线与故障注入**：刷新重连、同页真实断网、慢客户端、Redis 停机/恢复、
+   API 重启、连接配额（8 条活跃、第 9 条 429 + `Retry-After: 5`、关闭后释放）均已通过；
+   证据见 `evidence/2026-11-21-rerun/a05/`、`preview-fix/`、`network-cut/`、
+   `a05-faults/`、`a05-quota/`。
+3. **A09 普通审批与回归**：审批 Run `b43f3808...`（429 events、工具 8/8、审批 2/2、产物
+   哈希一致）、Team Run `f8aaf67b...`（主轨迹 16 turns/16 calls、两子 Agent 18/25 与
+   15/23 turns/calls）、Team stop（running→200→stopped）、连续性“蓝色海豚”均通过；
+   证据见 `evidence/2026-11-21-a09-remaining/`。
+4. **A05 模型错误**：不可达端点 `http://127.0.0.1:9/v1` 注入，Run `f82e9755...`
+   `failed llm_error`，engine.log 记录 attempt 1/3..3/3 共 3 次 `Connection error`，
+   `/healthz` 保持 200；脱敏启动参数与日志见 `evidence/2026-11-21-model-error/`。
+5. **证据补录**：A05 连接配额、A03（离线 Single/Team 交付）、A04、A07、A09 剩余、
+   模型错误、A10 Caddy 已全部归档到 `docs/spec/super-link-sse-t06/evidence/`；
+   `rerecord_required` 已清零。历史 `/tmp` 丢失项由新驱动的新证据取代，`/tmp` 不作为证据位置。
+6. **重启中断恢复（已修复复跑）**：新增 `converge_orphan_finalizations`，仅在确认旧 Worker
+   进程组已消失后把停留在 `executing` 的 finalization 置为 `failed`
+   （`worker_exit_unobserved`），记录 `sl.finalization.changed` 并释放 FIFO；Worker 仍存活或
+   身份无法确认时保持 `executing` 并记录 `worker_exit_unverified`，不发布交付、不因
+   `Run.failed` 直接跳过收敛。隔离环境实测（Run `62c56ded...` 运行中 SIGKILL API）：
+   重启健康后 0.243s finalization 收敛、`worker_exited_at` 仍为空、后续 Run
+   `dfc6fe56...` 在 2.127s 内启动、dispatch attempt=1、Run/派发均只有一行；证据
+   `evidence/2026-11-21-restart-auto-recovery/restart-auto-recovery.json`。
+   批量扫描改为 `run_id` keyset 游标分页（页大小 50），前 50 条持续阻断不会再让第 51 条
+   永久不被检查；回归构造 50 条身份缺失记录 + 第 51 条进程组已消失记录，断言同一轮收敛、
+   FIFO 释放、阻塞行保留 `worker_exit_unverified` 且下一轮重检无重复事件；证据
+   `evidence/2026-11-21-converge-sweep-fix/`。T06 已于 2026-11-21 复核通过；SSE 保持关闭。
 
 移交 T07：
 

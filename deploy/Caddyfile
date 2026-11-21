@@ -30,7 +30,13 @@
 }
 
 {$SITE_ADDRESS:localhost} {
-	encode gzip zstd
+	# SSE must stay uncompressed. Caddy's gzip writer buffers small writes, so a
+	# compressed event stream delivers preview frames and heartbeats in one batch
+	# at run end (A10 measured first byte after 8.4s and 83-103 frames in 0ms).
+	# Response-content-type matchers are unavailable here, so the exclusion is by
+	# the three streaming paths; everything else keeps gzip/zstd.
+	@not_sse not path /api/runs/*/events /api/super-link/spaces/*/events /api/business/events/stream
+	encode @not_sse gzip zstd
 
 	log {
 		output stdout

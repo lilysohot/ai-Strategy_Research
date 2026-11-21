@@ -192,6 +192,42 @@ async def test_hub_isolates_subscriptions_by_session():
     assert not hub.observed(team)
 
 
+async def test_preview_and_terminal_use_snapshot_uuid_format_for_hex_producer_ids():
+    hub = output.RunOutputHub()
+    session = uuid.uuid4()
+    run_id = uuid.uuid4()
+    sub = hub.subscribe([session], max_frames=8)
+
+    hub.publish(session, run_id.hex, _delta(text="visible"))
+    content = await sub.next()
+    hub.publish(
+        session,
+        run_id.hex,
+        {"type": EventType.RUN_COMPLETED.value, "status": "completed"},
+    )
+    terminal = await sub.next()
+
+    assert isinstance(content, output.PreviewItem)
+    assert content.run_id == str(run_id)
+    assert isinstance(terminal, output.PreviewItem)
+    assert terminal.run_id == str(run_id)
+    assert terminal.kind is output.PreviewKind.TERMINAL
+
+
+async def test_overflow_reset_reports_canonical_uuid_run_ids():
+    hub = output.RunOutputHub()
+    session = uuid.uuid4()
+    run_id = uuid.uuid4()
+    sub = hub.subscribe([session], max_frames=1)
+
+    hub.publish(session, run_id.hex, _delta(text="one"))
+    hub.publish(session, run_id.hex, _delta(text="two"))
+
+    reset = await sub.next()
+    assert isinstance(reset, output.OutputReset)
+    assert reset.run_ids == (str(run_id),)
+
+
 async def test_overflow_collapses_into_one_reset_for_affected_runs():
     hub = output.RunOutputHub()
     session = uuid.uuid4()

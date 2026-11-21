@@ -2,12 +2,12 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 / 日期 | v0.13 · 2026-11-21（SSE-T06 执行并收口，A10 代理 blocked） |
-| 状态 | 有效；基础通信、独立入口与控制面板的实施证据见 §12—§19；SSE-T01—T06 完成（T06 含 blocked/未覆盖项），T07 待开始；完整发布及真实研究业务验收未完成 |
+| 版本 / 日期 | v0.25 · 2026-11-21（T06 复核通过；重启自动收敛与批量扫描饥饿修复及回归；P2 第二实例/断线判定指令修正；容器记录改 `.txt`） |
+| 状态 | 有效；基础通信、独立入口与控制面板的实施证据见 §12—§19；SSE-T01—T05 完成；T06 补录完成并已于 2026-11-21 复核通过（A05 含连接配额、A03/A04/A07、A09 剩余、模型错误来源、A10 Caddy 部署代理均通过并归档；Caddy SSE 压缩缺陷与重启中断恢复缺陷均已修复复跑：重启健康后 0.243s 收敛、后续 Run 2.127s 启动、dispatch attempt=1、无重复派发；第二 API 属首版不支持范围，作为单 API 发布门槛）；T07 准备中（发布清单已按同库单 API、重启中断与 epoch 轮换修正，轮换已在隔离库演练；未连接业务库、未启用）；完整发布及真实研究业务验收未完成 |
 | 需求依据 | [产品需求 PR-SL-01](../product-requirements.md#24-super-link-独立协作模式2026-11-07)；[专项需求](../design/super-link-prd.md) SL-01—SL-22、SL-SSE-01—05 |
 | 技术依据 | [基础技术框架](../design/super-link-technical-design.md) |
 | 本轮目标 | 在保护既有模式的前提下，建立空间级可靠状态同步，再接通运行输出展示 |
-| 实施边界 | §12—§19 保存历史实现与启停证据；§20 是当前 SSE 执行清单，T01—T06 已实施并留证，T07 待开始；T06 仅使用隔离服务，未变更现有 8000/5173/4174 与共享 Redis，现有服务最近启停记录仍为 §18 |
+| 实施边界 | §12—§19 保存历史实现与启停证据；§20 是当前 SSE 执行清单，T01—T05 已收口，T06 已复核通过，T07 发布准备中；T06 仅使用隔离服务，未变更现有 8000/5173/4174 与共享 Redis，现有服务最近启停记录仍为 §18 |
 
 ## 1. 首版范围与完成定义
 
@@ -687,10 +687,18 @@ Team/Single 的可见运行输出。设计与遗漏分析见[SSE 设计稿](../d
 SSE-T01 已完成，实施契约见[技术框架 §11](../design/super-link-technical-design.md#11-sse-接入边界2026-11-20)。
 T02 持久事件与 T03 快照/SSE 接口已通过 SQLite 与隔离 PG 验收；T04 前端订阅与状态
 同步已复核收口。T05 已按规格接通 Team/Single 可见输出、成员归属、缺片 reset 与归档
-衔接并复核收口。T06 已在隔离环境完成真实浏览器、真实 Worker、故障注入、观测与普通
-模式回归：A03/A04/A07/A09 通过，A05 部分覆盖，A10 因无代理 `blocked`，见 §20.12。
-默认参数及首版单所有者范围已登记。改变产品行为或扩大部署范围时另行讨论。文档登记
-不启动现有服务、不迁移业务库。
+衔接并复核收口。T06 补录完成（2026-11-21 第二轮）：A05 刷新重连、同页真实断网、慢客户端、Redis 停机/恢复、
+API 重启与连接配额，A03/A04/A07，A09 审批工具轨迹/Team/停止/连续性，模型错误注入来源，
+以及 A10 真实 Caddy 2.11.9 部署代理均已归档并通过。Caddy 站点级 `encode` 压缩 SSE 的
+缺陷已修复（`deploy/Caddyfile` 按三条流式路径排除压缩）并复跑通过；第二 API 属首版
+不支持范围，作为单 API 发布门槛。原重启中断恢复缺陷已修复并复跑：仅在确认 Worker
+进程组消失后收敛 finalization 并释放 FIFO，重启健康后 0.243s 收敛、后续 Run 2.127s
+启动、dispatch attempt=1、无重复 Run/派发（`evidence/2026-11-21-restart-auto-recovery/`）。
+复核又发现批量扫描饥饿（固定 `run_id` 排序 `LIMIT 50`，前 50 条持续阻断会饿死第 51 条），
+已改为 keyset 游标分页并补回归（`evidence/2026-11-21-converge-sweep-fix/`）。
+T06 已于 2026-11-21 复核通过；SSE 保持关闭。T07 发布准备与正式库迁移记录见 §20.13。
+默认参数及首版单所有者范围已登记。改变产品行为或扩大部署范围时另行讨论。迁移执行
+不等于启用，`SERVER_SUPER_LINK_ENABLED` 仍为 false。
 
 ### 20.2 执行任务及依赖
 
@@ -703,8 +711,8 @@ T02 持久事件与 T03 快照/SSE 接口已通过 SQLite 与隔离 PG 验收；
 | SSE-T03 空间快照与 SSE 接口 | T02 | 独立空间快照/订阅接口、补读、鉴权、心跳、连接释放和有界缓冲 | 快照切流无空隙；重复去重、游标过期重新同步；Run 终态不关闭空间观察；满足约定拓扑下的路由与权限隔离 | 实现完成，SQLite 与隔离 PG 验收通过，见 §20.9 |
 | SSE-T04 前端关键状态闭环 | T03 | Super-link 独立订阅与状态管理，审批/控制/交付同步；检查 `SuperLinkView.vue` 及现有 `sse.ts` 的复用边界 | 页面离线期间完成交接后可准确恢复；保留历史分页、未提交输入、幂等和版本冲突；旧空间迟到事件不污染新空间；普通模式不变 | 复核通过并收口（2026-11-20）；四轮复核共 10 项状态竞态已修复，前端单测 145 passed、类型/构建通过；未做真实浏览器验收，见 §20.10 |
 | SSE-T05 真实运行输出适配 | T04 | Worker/Bridge/Orchestrator/Relay 输出适配，Team 成员归属，实时与归档内容衔接 | Team 与 Single 实际运行内容可实时展示；缺片修复、最终文本对齐；无思考流也正常；按 T01 拓扑验证跨进程/实例来源，不重复执行工具 | 复核通过，已收口（2026-11-21），见 §20.11 |
-| SSE-T06 故障、兼容与观测验收 | T05；定向测试随 T02—T05 同步完成 | 后端/前端针对性测试、隔离 PG/Redis、真实 Worker、浏览器与代理链路；连接和发布指标 | §20.4 场景有证据；运行展示和业务执行故障可区分；队列/连接有界；普通 single/team、审批、停止和连续性无回归 | 已执行并收口（2026-11-21）：A03/A04/A07/A09 通过，A05 部分覆盖，A10 代理 blocked，见 §20.12 |
-| SSE-T07 发布准备与启用核对 | T06 | 核对业务库版本、控制迁移与 SSE 迁移顺序、配置、备份、兼容回退与发布说明 | 隔离环境验证升级及保留数据的回退；形成具体部署清单。准备完成与实际启用分别记录，启用按用户届时指令执行 | 待开始 |
+| SSE-T06 故障、兼容与观测验收 | T05；定向测试随 T02—T05 同步完成 | 后端/前端针对性测试、隔离 PG/Redis、真实 Worker、浏览器与代理链路；连接和发布指标 | §20.4 场景有证据；运行展示和业务执行故障可区分；队列/连接有界；普通 single/team、审批、停止和连续性无回归 | 复核通过（2026-11-21）：A05（含连接配额）、A03/A04/A07、A09 审批工具轨迹/Team/停止/连续性、模型错误来源、A10 Caddy 2.11.9 部署代理均通过并归档；Caddy SSE 压缩与重启中断恢复缺陷均已修复复跑。第二 API 属首版不支持范围；T07 启用门槛见 §20.12 |
+| SSE-T07 发布准备与启用核对 | T06 | 核对业务库版本、控制迁移与 SSE 迁移顺序、配置、备份、兼容回退与发布说明 | 隔离环境验证升级及保留数据的回退；形成具体部署清单。准备完成与实际启用分别记录，启用按用户届时指令执行 | 已迁移、待启用（2026-11-21）：正式库已完成窗口备份、主密钥轮换、167/167 凭据重加密、`sl_0004 → sl_0006` 迁移、单 API 启动与 Caddy 2.6.2 `:8080` 入口部署，见 T07 §6.8 与 §20.13；SSE 未启用；尚余真实模型连接、TLS、定时备份/积压监控、迁移失败处置与责任人确认 |
 
 T01 不要求新增一个独立契约文档：正式决定集中补入技术框架 §11，本设计稿保留依据。
 T02—T05 每完成一项先跑相关回归再推进；T06 汇总端到端和故障场景，不把所有验证留到最后。
@@ -725,8 +733,9 @@ T02—T05 每完成一项先跑相关回归再推进；T06 汇总端到端和故
 
 ### 20.4 验收矩阵
 
-以下场景已执行；T06 负责部分的结果与限制见 §20.12。A10 因无可用代理标 `blocked`，
-不标为通过；未使用历史通信测试数量替代本批证据。
+以下场景已执行；T06 负责部分的结果、缺失证据与启用门槛见 §20.12。A10 已用真实
+Caddy 2.11.9（部署 Caddyfile）与历史 nginx 1.31.9 执行核心场景并通过；第二 API 属首版
+不支持范围，作为单 API 发布门槛；未使用历史通信测试数量替代本批证据。
 
 | 编号 | 场景与预期结果 | 负责任务 |
 |---|---|---|
@@ -749,7 +758,9 @@ T02—T05 每完成一项先跑相关回归再推进；T06 汇总端到端和故
 
 1. **契约可实施**：T01 完成，事件来源、事务/提交顺序、快照/游标、权限及拓扑均有确定方案。
 2. **关键状态闭环**：T02—T04 完成，优先通过 A01—A04 和相关隔离测试；不依赖逐 token 流才能成立。
-3. **实时展示与故障验收**：T05—T06 完成，A01—A10 适用部分及既有模式回归有证据；保留未支持边界。
+3. **实时展示与故障验收**：T05 完成，T06 证据已补齐，A01—A10 适用部分与既有模式
+   回归均有可复核证据；重启中断恢复与批量扫描饥饿缺陷均已修复并有回归，T06 已复核
+   通过，本门槛通过；SSE 仍保持关闭，保留未支持边界。
 4. **可部署**：T07 的准备完成，迁移、配置、备份、代理与回退方案明确；实际启用单独记录。
 
 最近操作记录显示业务库此前仅应用到 `sl_0004_recovery`，`sl_0005_controls` 只在隔离库
@@ -761,8 +772,13 @@ T02—T05 每完成一项先跑相关回归再推进；T06 汇总端到端和故
 需求、设计依据、模块接口、任务依赖及验收场景已经建立。T01 已将事件目录、事务提交、
 游标、快照和部署范围定为实施契约，T02 完成持久事件账本与来源接线，T03 完成快照与
 SSE 接口，T04 完成前端订阅、状态合并与页面接入，T05 完成真实运行输出适配并复核收口，
-T06 完成隔离环境下的故障、兼容与观测验收。T07 尚未实施；T06 仍存在 A10 blocked 与
-未覆盖项，不具备直接正式启用的条件。后续进度只更新本节及对应实现证据。
+T06 补录完成：A05（含连接配额）、A03/A04/A07、A09 剩余、模型错误来源与 A10 Caddy
+部署代理均已归档并通过，Caddy SSE 压缩、重启中断恢复与批量扫描饥饿缺陷均已修复；
+T06 已于 2026-11-21 复核通过。T07 已建立仓库侧发布规格与清单，完成迁移前只读核对、
+隔离恢复/迁移/回退与 epoch 轮换演练，并在 2026-11-21 窗口内完成正式库备份、主密钥
+轮换、167/167 凭据重加密、可选迁移至 `sl_0006_events`、单 API 启动与 Caddy 入口部署；
+SSE 仍未启用，剩余门槛为真实模型连接、TLS、运维闭环与责任人确认。后续进度只更新本节
+及对应实现证据。
 
 ### 20.7 SSE-T01 完成记录（2026-11-20）
 
@@ -985,44 +1001,212 @@ T05 复核通过，收口。未修改代码、未启动服务。
 影响；多标签页与重连后的 epoch 切换；真实 Worker/模型流式端点；API 重启、非所有者
 实例与 Redis 故障下的事实/归档可用性；普通 single/team、审批、停止与连续性回归。
 
-### 20.12 SSE-T06 完成记录（2026-11-21）
+### 20.12 SSE-T06 执行记录（2026-11-21，复核通过）
 
 按 [spec.md](../spec/super-link-sse-t06/spec.md) 与
 [tasks.md](../spec/super-link-sse-t06/tasks.md) 在隔离环境执行。未连接或迁移业务库，
 未停止、重启或写入现有 8000/5173/4174 进程与共享 Redis 6379；未改变 `sl1` 游标、
-事件信封、快照协议、预览帧字段或普通模式运行流。T06 新增观测面，并修复两项运行时
-问题；A10 因缺少代理镜像标 `blocked`。
+事件信封、快照协议、预览帧字段或普通模式运行流。T06 新增观测面，并修复运行时问题；
+本轮执行结束（随后于 2026-11-21 补验部分场景），首轮因若干 `/tmp` 证据丢失而收窄结论。
+2026-11-21 先后补验 A05 刷新重连、A09 审批子项、A05 模型错误现象和 T07 §6.4 epoch
+轮换演练；随后修复 P1 Run ID 缺陷并重跑，确认可见预览、终态清空与归档替换；再以
+浏览器侧 TCP 代理切断既有连接补验同页真实断网恢复；随后补录 A05 慢客户端、Redis
+停机/恢复、API 重启，并用真实 nginx 1.31.9 执行 A10 核心代理场景。第二轮补录（本轮）
+完成：A05 连接配额、A03/A04/A07、A09 审批工具轨迹/Team/停止/连续性、模型错误注入
+来源，以及 A10 真实 Caddy 2.11.9 部署代理全部通过并归档；Caddy 站点级 `encode`
+压缩 SSE 的缺陷已修复复跑（`attempt-gzip-buffered/` 保留修复前证据）。第三轮修复了
+重启中断恢复缺陷并复跑：新增周期收敛，仅在确认 Worker 进程组消失后把 executing
+finalization 置为 failed 并释放 FIFO；重启健康后 0.243s 收敛、后续 Run 2.127s 启动、
+dispatch attempt=1、无重复 Run/派发（`evidence/2026-11-21-restart-auto-recovery/`）。
+复核随后发现批量收敛的窗口饥饿：固定 `run_id` 排序 `LIMIT 50` 时，前 50 条持续阻断会让
+第 51 条永远得不到检查；已改为 keyset 游标逐页全量推进，并补“前 50 条阻断、第 51 条可
+恢复”的回归（`evidence/2026-11-21-converge-sweep-fix/`）。T06 已于 2026-11-21 复核通过；
+第二 API 属首版不支持范围，作为单 API 发布门槛；SSE 保持关闭。
 
 | 交付 | 已实现/验证内容 | 证据与限制 |
 |---|---|---|
 | 观测面 | 新增 `server/super_link/observability.py` 进程内计数；`stream.py`/`events.py` 接入连接、慢关闭、预览与通知计数；新增 `GET .../diagnostics`，返回 process 计数、`head_seq`、`unnotified_count` 与最老积压年龄，数据库异常 503 | `tests/test_super_link_diagnostics.py` 覆盖所有者、非所有者 404、关闭功能 404、503 与通知递增；计数不跨实例 |
-| 连接配额 | `acquire_connection` 失败返回 429 + `Retry-After: 5`；SQLAlchemyError 返回 503 `event_chain_unavailable` | 8 条活跃连接时第 9 条被拒，关闭后配额释放 |
+| 观测修复（复核 P2） | `stream.CloseState` 记录首个关闭原因；`CloseState.count` 幂等，生成器与响应层 teardown 都可补记——HTTP 寿命超时先取消生成器时，响应层仍能记入 `max_age_closed`；发送阻塞记为 `slow_closed`；先到者计数、后到者跳过 | 新增回归 `test_response_deadline_counts_when_body_teardown_has_no_cause`：生成器无原因时由响应层补记，重复调用不双计；数据库读取挂起断言 `opened=1`、`closed=1`、`max_age_closed=1`；发送阻塞场景 `max_age_closed + slow_closed=1`；输出归档 `evidence/2026-11-21-close-count-fix/`（pytest 82 passed、Ruff、Pyright）；复核通过（2026-11-21）：两层兜底可补记且不双计，提前发送超时与普通取消分类正确 |
+| 连接配额 | `acquire_connection` 失败返回 429 + `Retry-After: 5`；SQLAlchemyError 返回 503 `event_chain_unavailable` | 8 条原始 socket SSE 同时 200，第 9 条 429 `Retry-After: 5`、`too_many_connections`；诊断 active 0→8→8→7→8→0、rejected=1、closed=9；证据 `evidence/2026-11-21-a05-quota/` |
 | 协作派发修复 | `coordination.enqueue_direct` 统一调用 `stage_run_change(..., "created")`，避免直接写事件导致的 `change_key_conflict` | 相关定向测试通过；未改派发顺序与游标语义 |
 | API 关停修复 | `deploy/entrypoint.web.sh` 增加 `--timeout-graceful-shutdown 10`；`docker-compose.yml` 增加 `stop_grace_period: 30s` | 1 条 SSE 连接下关停约 10.6s，日志出现 “Application shutdown complete”；修复前会挂起超过 1 分钟 |
-| A03 断线完成 | 无 SSE 客户端时 Single 运行完成并收尾；重开页面读取快照与补读，事件 18..329 连续无缺口/重复，无第二个 Run | 浏览器 `completed_run_summary.jpg`；归档与 Run 状态一致。限制：未覆盖浏览器断网中的同页重连 |
-| A04 控制幂等 | 同幂等键重复停止返回原结果；旧 `expected_version` 409；双标签页一致；捕获“正在停止”→“已停止” | `/tmp/t06-a04-stop.json`（control_version 3）、`stop_status_final.jpg`；未出现假终态 |
-| A05 慢客户端 | SO_RCVBUF=4096 且不读，约 300 条 14.5KB 合成事实后约 16s 有界关闭 | `slow_closed=1`，配额释放，其他 API 正常；诊断计数可读 |
-| A05 多成员输出 | 真实 Team 运行（空间 2，Run `6cd9690304645b27a0f119d4da054b54`）输出协调者与两个成员预览 | 协调者 645 帧、成员 587/426 帧，同一 `output_epoch` 内按成员/块/序号；`t06-sse-team-members.log` |
-| A05 Redis 故障 | 停止 16379 后业务仍落库；SSE 从数据库补读 4 条事实；恢复后积压归零并补发 | 未通知峰值 4、最老约 27.7s；`notifier.failed` 增加后恢复；未触碰 6379 |
-| A05 API 重启 | 重启前后三个空间的 cursor/runs/deliveries/control 一致；归档与快照可读；无重复 Run | `/tmp/t06-restart-before.json`；进程内计数归零，预览不持久化 |
-| A05 故障区分 | 真实 Team 首轮出现 `Research intake did not complete (llm_error)`，空间流继续，运行终态为 `failed` | 作为业务故障样本；未单独启动指向不可达端点的实例，故该项未标通过 |
-| A07 权限隔离 | 跨用户/跨空间 snapshot、events、diagnostics、deliveries、delivery detail 均 404；坏签名/过期令牌 401；停用用户后活跃 SSE 收到 `sl.auth_required`，恢复后重新 200 | `/tmp/t06_auth_isolation.py`；未泄露存在性 |
+| A03 断线完成 | 无 SSE 客户端时 Single 与 Team 运行完成并收尾；重开页面读取快照与补读，cursor 21→35（Single）、8→15（Team），facts 连续无缺口/重复，无第二个 Run；Team delivery 1 条 | 证据 `evidence/2026-11-21-a03-offline-completion/`（JSON、截图、驱动）；同页断网见 A05 网络切断证据 |
+| A04 控制幂等 | 同幂等键重复停止 version 不变；旧 `expected_version` 409 `control_version_conflict`；双标签页第二个提交 409；停止 200→`stopping`，刷新时仍 running/`finished_at=null`，最终 `stopped`/version 7，无新增 Run | 证据 `evidence/2026-11-21-a04-control/a04-control-idempotency.json`；未出现假终态 |
+| A05 慢客户端 | SO_RCVBUF=4096 且不读，慢连接被有界关闭；正常客户端持续收取 | `slow_closed=1`、`active_total` 1→0；正常客户端 300 条 `sl.test.bulk` 与 876 帧预览；运行未失败；证据 `evidence/2026-11-21-a05-faults/a05-slow-client.json` |
+| A05 多成员输出 | 真实 Team 运行（空间 2，Run `6cd9690304645b27a0f119d4da054b54`）输出协调者与两个成员预览 | 协调者 645 帧、成员 587/426 帧，同一 `output_epoch` 内按成员/块/序号；原日志已丢失，第二轮以 A09 Team 证据（`evidence/2026-11-21-a09-remaining/a09-team-fix.json`，8571 delta、主轨迹与两个子轨迹）复核成员归属与并行输出 |
+| A05 Redis 故障 | 隔离 Redis 16379/15 停机：业务仍落库，SSE 从数据库补读；恢复后积压归零并补发 | pause 事件 331/332 约 1.54s 内到达；`notifier.failed=2`、`unnotified_count=2`、最老约 2.019s；恢复后积压 0、resume 2 条；未触碰 6379；证据 `evidence/2026-11-21-a05-faults/a05-redis-outage.json` |
+| A05 API 重启 | 停机重启 API 18000，前后读取游标、快照、数据库、归档与诊断 | 11 项检查全 true：游标/快照/数据库/归档不变、归档可读、预览计数重置、新进程 SSE 200、无新预览、无重复 Run/事件；证据 `evidence/2026-11-21-a05-faults/a05-api-restart.json` |
+| A05 故障区分 | 独立 API/Worker 指向不可达端点 `http://127.0.0.1:9/v1`；Run `f82e9755...` failed `RuntimeError: Research intake did not complete (llm_error)`，engine.log 3 次 `Connection error`（attempt 1/3..3/3），`/healthz` 仍 200 | 证据 `evidence/2026-11-21-model-error/`（JSON、脱敏启动参数、engine 日志） |
+| A07 权限隔离 | 跨用户 snapshot/events/diagnostics/deliveries 均 404；garbage/篡改令牌 401；owner 200；停用用户后活跃 SSE 收到 terminal `auth_lost` 帧并关闭，`auth_revoked=3`、active 0 | 证据 `evidence/2026-11-21-a07-auth/a07-auth.json`；未泄露存在性 |
 | A07 审批持久化 | 源审批保存失败注入不产生 `sl.intervention.changed`，`ControlRecord` 为 0 | `tests/test_super_link_event_sources.py` 新增回归 |
-| A09 普通模式 | 普通 single `57b98f0f...` 完成，同会话追问 `b831a364...` 成功；普通停止约 14s 进入 `stopped`（`stopped_by=user_stop`）；普通 team 重试成功，含两个成员轨迹 | 定向 143 passed；普通审批 UI、工具/产物单独实操未覆盖 |
-| A10 代理 | 无 nginx/caddy 二进制，`caddy:2-alpine` 拉取失败 | `blocked`；未声称代理缓冲/压缩通过；T07 前需补跑 |
-| 自动化 | 隔离 PG 8 passed；定向后端 112 + 143 passed；Ruff/Pyright 通过；前端 170 passed、typecheck/build 通过 | PG 测试会 TRUNCATE 隔离库，运行时空间数据已清空；证据保留在 `/tmp` 与 `/tmp/trae/screenshots/` |
+| A09 普通模式 | 审批 Run `b43f3808...` 429 events、tool_started/finished=8/8、approval_requested/resolved=2/2、产物 sha256 `d4522e...`；Team Run `f8aaf67b...` completed（8571 assistant_delta、128 tool_started/finished、主轨迹 16 turns/16 calls、两个子 Agent 18/25 与 15/23 turns/calls），Team stop running→200→stopped；连续性“蓝色海豚”两轮 completed | 证据 `evidence/2026-11-21-a09-remaining/`（两个 JSON、日志、子轨迹） |
+| A10 代理 | 真实 Caddy 2.11.9 容器 18081 使用部署 `deploy/Caddyfile`（仅改站点地址与上游）；历史 nginx 1.31.9 证据保留 | Caddy `pass`：SPA 200、SSE 200 未压缩、`Via: 1.1 Caddy`；Run completed，809 预览帧跨 23,280ms、首帧早于终态、2 心跳；SIGKILL 后直连关闭/代理 502/已建立 SSE 0.512s EOF；重启后 200 重连并补读 probe `seq=34`；浏览器冒烟 pass。修复前 gzip 压缩 SSE：首字节 8.43s、103 帧成批、40s 0 心跳。证据 `evidence/2026-11-21-a10-caddy/`；第二 API 属首版不支持范围（单 API 发布门槛） |
+| 自动化 | 隔离 PG 8 passed；定向后端 112 + 143 passed（早期输出未持久化）；复核修复后 82 passed（输出已归档）；Ruff/Pyright 通过；前端 170 passed、typecheck/build 通过 | PG 测试会 TRUNCATE 隔离库，运行时空间数据已清空；本轮补录证据均已归档到 `evidence/` |
+
+证据归档（2026-11-21 复核 → 第二轮补录清零）：
+
+- 首轮 JSON、日志与截图曾写入 `/tmp` 与 `/tmp/trae/screenshots/` 并丢失；隔离库被 PG
+  测试 TRUNCATE，Redis 容器与临时 runs 根已清理，无法从运行数据反推。
+- 持久归档位置统一为 `docs/spec/super-link-sse-t06/evidence/`，随仓库提交；`/tmp`
+  不再作为验收证据位置，清单见 `evidence/manifest.json`。
+- 首轮列出的五项待补录均已在第二轮清零：A10 改用真实 Caddy 2.11.9 并修复 SSE 压缩
+  缺陷；A05 连接配额、A05 模型错误来源、A09 剩余项、A03/A04/A07 均已重新执行并归档
+  （见下表）。第二 API 仍属首版不支持范围，作为单 API 发布门槛。
+- 证据判定按 spec §6 执行；仅自动化测试通过不能替代真实链路证据。
+
+2026-11-21 补验（仍在隔离环境，未触碰业务库、共享 Redis 6379 与现有
+8000/5173/4174）：
+
+| 场景 | 结果 | 归档与限制 |
+|---|---|---|
+| A05 浏览器刷新重连与预览 | 通过（浏览器断线） | 刷新重连已确认两条 SSE 连接 `output_epoch` 不同（`df513d67…` → `fdd2e750…`）、cursor seq 3→8、单 Run completed、事件 1..23 无缺口。P1（run ID 混用带/不带连字符）修复后重跑见 `evidence/2026-11-21-preview-fix/`：预览刷新前 55 帧、刷新后 120 帧均可见，`run_id_formats=['uuid']`，新 epoch `0a605638…` → `b2dd291a…`，终态 `live_visible=false`，最终刷新归档正文替换预览。同页断网另列下行 |
+| A05 同页真实断网恢复 | `pass` | 浏览器 → `127.0.0.1:15174` 本地 TCP 代理 → Vite 15173；`kill -9` 代理切断已建立连接（cut `07:06:47.372Z`，旧连接 8ms 内结束），页面转“连接中断，正在重连”，实时预览清空；重启代理后自动重连 ready `07:06:53.670Z`，cursor seq 3→8，新 epoch 序列 `277eee69…`/`aa87a03c…`，预览恢复；终态与最终刷新 `live_visible=false`、归档正文替换。断网事实补读：pause/resume 事件 28/29 在断网窗口 `07:14:26.391Z` 落库，重连后页面 cursor 27→29 并显示“协作已暂停”（该事实经快照/周期刷新补读，未观察到 SSE 重放）。全程 1 个 `/api/super-link/spaces` POST、DB 1 个 completed Run，无重复提交。证据 `evidence/2026-11-21-network-cut/`（JSON、5 张主流程截图、3 张补读截图、db.txt、驱动脚本） |
+| A09 普通审批与产物 | 部分通过 | “仅本次”批准 200、附替代指令拒绝、300 秒超时；`t06-approval.txt` 16B、sha256 `d4522ec5…` 与 artifacts 一致；证据 `…/a09/`。仅关闭审批子项；普通 Team、停止、连续性与工具调用轨迹待补，不要求补做破坏性删除批准 |
+| A05 模型错误 | 部分通过 | 不可达端点实例使 Run `080974be…` 终态 `failed (llm_error)`，同实例 `/healthz` 200；恢复端点后 `f873ea42…` completed。缺少脱敏启动参数/环境记录与连接异常日志，注入因果链待补 |
+| T07 §6.4 epoch 轮换演练 | `pass` | 隔离库重现旧游标 400→200 缺陷；轮换 `affected=1`、封存 10 条后 COMMIT；旧游标此后始终 410，新快照 new_epoch:0，旧 epoch 130 行保留；identity hash 仅覆盖旧序号 1—100 的部分字段。合成事件，未在真实备份恢复副本执行 |
+| A05 其余故障注入 | `pass` | 慢客户端（`slow_closed=1`、正常客户端 300 条事实+876 帧预览）、Redis 停机/恢复（积压 2/最老 2.019s→0，resume 2 条）、API 重启（11/11 检查）；证据 `evidence/2026-11-21-a05-faults/` |
+| A10 代理 | `partial` | 真实 nginx 1.31.9：18080 静态 SPA + `/api` 代理；响应头、SSE 不压缩、31 帧预览增量、心跳 15000/15049ms、API 停止 502/页面断连、重启自动重连（cursor 400→414）并补读 probe seq 415、无重复 Run、归档可见。证据 `evidence/2026-11-21-a10-proxy/`。限制：gzip+SSE EOF 不传播（`gzip-incremental-attempt/`）、第二 API 属首版不支持范围（单 API 发布门槛）、代理为 nginx 非 Caddy |
+
+2026-11-21 第二轮补录（本轮，仍为隔离环境）：
+
+| 场景 | 结果 | 归档与限制 |
+|---|---|---|
+| A05 连接配额 | `pass` | 8 条原始 socket SSE 同时 200；第 9 条 429 `Retry-After: 5`、`too_many_connections`；诊断 active 0→8→8→7→8→0、rejected=1、closed=9；证据 `evidence/2026-11-21-a05-quota/` |
+| A03 断线完成与 Team 交付 | `pass` | Single：Run `c427fac1...`、cursor 21→35、facts 22..35 无缺口；Team：Space `4e5944cf...`、Run `f7ffca76...`、delivery 1、cursor 8→15、facts 9..15 含 `sl.delivery.registered/published`；证据 `evidence/2026-11-21-a03-offline-completion/` |
+| A04 控制幂等与双标签页 | `pass` | 幂等键复用 version 不变；旧 version 409；双标签 409；stop 200→stopping，刷新仍 running，最终 stopped/version 7、无新增 Run；证据 `evidence/2026-11-21-a04-control/` |
+| A07 跨用户与撤权 | `pass` | 跨用户 snapshot/events/diagnostics/deliveries 404；garbage/篡改 token 401；owner 200；停用后 terminal `auth_lost`、`auth_revoked=3`、active 0；证据 `evidence/2026-11-21-a07-auth/` |
+| A09 审批工具轨迹、Team、停止与连续性 | `pass` | 审批 Run 429 events、tool 8/8、approval 2/2、产物 sha256 一致；Team Run completed（8571 delta、128 tool、主轨迹 16/16、子 Agent 18/25 与 15/23）；Team stop 200→stopped；连续性两轮 completed；证据 `evidence/2026-11-21-a09-remaining/` |
+| A05 模型错误来源 | `pass` | 不可达端点实例 Run `f82e9755...` failed `llm_error`，engine.log 3 次 `Connection error`，`/healthz` 200；启动参数脱敏；证据 `evidence/2026-11-21-model-error/` |
+| A10 Caddy 部署代理 | `pass` | 真实 Caddy 2.11.9 容器 18081；SPA/SSE 头正确且未压缩；809 预览帧/23,280ms、2 心跳；SIGKILL 后 0.512s EOF、代理 502；重启补读 probe `seq=34`；浏览器 pass；证据 `evidence/2026-11-21-a10-caddy/` |
+| Caddy SSE 压缩缺陷 | 已修复 | 站点级 `encode gzip zstd` 压缩 SSE：首字节 8.43s、103 帧成批、40s 0 心跳；`deploy/Caddyfile` 按三条流式路径排除后复跑通过；修复前证据 `attempt-gzip-buffered/` |
+| 重启中断恢复 | 已修复复跑 | 修复前：Run `d420618f...` failed、finalization 停在 `executing`、后续 Run `f992e294...` 永久 queued（`restart-stale-finalization.json`）。修复后新增 `converge_orphan_finalizations`；实测运行中 SIGKILL，重启健康后 0.243s 收敛为 failed（`worker_exit_unobserved`，`worker_exited_at` 为空），后续 Run `dfc6fe56...` 2.127s 启动、dispatch attempt=1、无重复 Run/派发（`restart-auto-recovery.json`）；Worker 存活/身份不明时保持阻断（单测覆盖） |
+| 重启中断恢复缺陷修复 | `fixed` | `converge_orphan_finalizations` 仅在确认 Worker 进程组消失后收敛 finalization、记录 `sl.finalization.changed` 并释放 FIFO；不伪造退出见证、不发布交付；重复收敛幂等。自动化见 `tests/test_super_link_recovery.py`，运行时见 `evidence/2026-11-21-restart-auto-recovery/` |
+| 批量收敛扫描饥饿（复核 P2） | `fixed` | 原扫描固定 `run_id` 排序 `LIMIT 50`，前 50 条持续阻断会饿死后续可恢复行；改为 keyset 游标逐页推进（页大小 50），阻塞行不再挤占窗口且下一轮仍会重检。回归 `test_convergence_sweeps_past_a_full_page_of_blocked_rows`；定向 15 passed、Ruff、Pyright；证据 `evidence/2026-11-21-converge-sweep-fix/` |
+
+T06 整体已于 2026-11-21 复核通过；SSE 保持关闭。第二 API 属首版不支持范围，作为单
+API 发布门槛。
+
+复核发现并修复 **P1 Run ID 格式缺陷**：Worker 预览使用无连字符 `Run.id.hex`，快照
+使用带连字符 UUID，前端按快照字符串索引，导致实时预览抽屉查找为空。已在
+`server/super_link/output.py` 的预览入口统一为带连字符 UUID（reset 与终态复用），
+并在 `tests/test_super_link_output.py`、`tests/test_super_link_stream.py` 用 `.hex`
+发布做回归；50 passed、Ruff 通过、Pyright 0 errors。修复后浏览器重跑确认预览在
+刷新前后可见、`run_id` 全为 UUID、终态清空、最终归档替换，证据见
+`evidence/2026-11-21-preview-fix/`；同页真实断网恢复随后补验通过，证据见
+`evidence/2026-11-21-network-cut/`。
 
 限制与移交 T07：
 
 - 首版只支持单 API 所有者；未实现所有权锁，第二实例未启动验证。T07 必须把“单 API
   实例”写入部署约束，或先实现所有权保护再评估多实例。
-- 代理缓冲/压缩未验证（A10 `blocked`）；心跳与 `X-Accel-Buffering: no` 只有直连证据。
-- 浏览器断网后的同页重连/新 `output_epoch` 未实测，仅由前端单测与 API 级新连接覆盖；
-  普通审批真实 UI 流程、工具/产物单独实操未覆盖。
+- A10 已用真实 Caddy 2.11.9（18081，部署 `deploy/Caddyfile` 仅改站点地址与上游）验证
+  响应头、SSE 不压缩、预览/心跳增量、API 停止/重启与自动重连；站点级 `encode` 会压缩
+  SSE，首字节延迟 8.43s 且无心跳，`deploy/Caddyfile` 已按三条流式路径排除压缩后复跑
+  通过。历史 nginx 1.31.9 的 gzip+SSE EOF 缺陷保留为代理特定路径。第二实例仍未验证。
+- 重启中断恢复缺陷已修复：仅在确认 Worker 进程组消失后把 executing finalization 收敛
+  为 failed（`worker_exit_unobserved`）并释放 FIFO；Worker 存活或身份无法确认时保持
+  阻断并记录 `worker_exit_unverified`。运行证据见
+  `evidence/2026-11-21-restart-auto-recovery/restart-auto-recovery.json`。随后修复批量
+  扫描饥饿：keyset 游标分页覆盖全部候选，前 50 条阻断不再饿死后续行，回归见
+  `evidence/2026-11-21-converge-sweep-fix/`；T06 已复核通过，SSE 保持关闭。
+- 浏览器刷新重连、同页真实断网恢复、可见预览、终态清空与归档替换均已补验；断网
+  通过浏览器侧 15174 TCP 代理切断既有连接实现，恢复后自动重连、预览清空/恢复、
+  断网事实补读与单 Run 无重复提交均确认。A05 慢客户端、Redis 停机/恢复、API 重启
+  已补录并归档。普通审批 UI 与工具/产物已补验，但批准破坏性删除命令的落盘未覆盖。
 - 真实模型端点可用并返回 reasoning，但首轮 Team intake 出现 45s 超时（`llm_error`），
   重试成功；T07 需把模型延迟/超时纳入运行失败排查说明。
 - 含 SSE 长连接的 API 关停必须保留 graceful timeout；部署若绕过更新后的 entrypoint，
   关停仍可能长时间挂起。
 - T06 隔离 PG 已被 PG 测试 TRUNCATE；Redis 容器与临时 runs 根在收口时清理，不保留
-  可复用运行时空间数据，证据以脚本输出、JSON 与截图为准。
-- 正式启用仍由 T07 核对迁移、配置、备份、回退与代理；T06 完成不代表 SSE 已正式启用。
+  可复用运行时空间数据；两轮补录证据均已归档到 `docs/spec/super-link-sse-t06/evidence/`
+  的 `2026-11-21-rerun/`、`2026-11-21-preview-fix/`、`2026-11-21-network-cut/`、
+  `2026-11-21-a05-faults/`、`2026-11-21-a05-quota/`、`2026-11-21-a03-offline-completion/`、
+  `2026-11-21-a04-control/`、`2026-11-21-a07-auth/`、`2026-11-21-a09-remaining/`、
+  `2026-11-21-model-error/`、`2026-11-21-a10-caddy/` 与历史 `2026-11-21-a10-proxy/`。
+- 正式启用仍由 T07 核对迁移、配置、备份、回退与代理；T06 已复核通过，但不代表 SSE
+  已正式启用。
+
+### 20.13 SSE-T07 准备记录（2026-11-21，未启用）
+
+按 [spec.md](../spec/super-link-sse-t07/spec.md) 与
+[tasks.md](../spec/super-link-sse-t07/tasks.md) 建立仓库侧发布准备清单。仓库侧准备轮
+只读取代码、迁移与部署配置，未连接或迁移业务库，未启动 API/Worker/前端/代理，未修改
+`.env`；现场核对轮以只读方式查询业务库并执行一次整库备份，迁移/回退/轮换只在
+`apodex_t07_drill` 隔离副本执行，隔离 API 已停止；两轮均未改变 `sl1` 游标、事件信封、
+快照/预览协议或普通模式行为。
+
+| 项目 | 准备结论 |
+|---|---|
+| 迁移 | Legacy 与可选 schema 分表管理；可选链到 `sl_0006_events`（`sl_0005_controls` 在前）。容器入口只跑 legacy，可选迁移需显式执行 `alembic -c server/super_link/alembic.ini upgrade head`；`/readyz` 不校验可选表，启用前须单独核对 |
+| 配置 | `SERVER_SUPER_LINK_ENABLED` 默认关闭；Redis URL、`super-link:` 命名空间与事件环境独立；SSE 心跳、轮询、寿命、连接数、缓冲与预览队列均有上限；要求 `SERVER_DISPATCH_ENABLED=true`、`SERVER_RESTORE_MODE=false` |
+| 备份 | 迁移前整库备份并验证可恢复；业务库、运行数据、配置与 Caddy 数据成组备份；事件账本无自动保留任务，禁止直接删除事件行 |
+| 回退 | 关闭功能不删数据、不 downgrade；镜像回退先关闭功能；数据恢复后必须按 [T07 spec §6.4](../spec/super-link-sse-t07/spec.md#64-恢复后的-epoch-轮换手工操作) 轮换 epoch、保留旧事件（仅允许更新 `notified_at`）并验证旧游标 410；轮换未演练通过时保持 SSE 关闭 |
+| 拓扑 | 同一业务库只允许一个正常 API：启动孤儿回收与 Super-link 开关无关，第二实例会把首实例活跃 Run 写成 `failed/stopped`；额外核对使用隔离库或不执行启动恢复的只读工具。Caddy `flush_interval -1`、`X-Accel-Buffering: no` 与停机优雅窗口为发布约束；nginx 等价配置为 `proxy_buffering off` + `add_header X-Accel-Buffering no`。A10 已实测 Caddy 站点级 `encode` 会压缩 SSE，`deploy/Caddyfile` 已按三条流式路径排除；历史 nginx 的 gzip+SSE EOF 缺陷同样要求排除 SSE 压缩或确保冲刷压缩尾块 |
+| 重启 | API 关停会终止活跃 Worker，重启可能真实中断 Run；重启前暂停新任务并等待收尾，或明确停止并记录中断 Run；重启后按持久化终态展示，重连不触发重新提交 |
+| 启用门槛 | T06 §8.1 六项已均有证据，重启中断恢复与批量扫描饥饿缺陷均已修复并有回归，T06 已复核通过（2026-11-21）；2026-11-21 已完成 DEBUG/MASTER_KEY/Caddy/Redis 命名空间配置、正式库迁移与关闭态入口冒烟；启用仍需真实模型连接验证、TLS/域名、定时备份与积压监控、迁移失败处置/恢复窗口、责任人确认，并由用户指令确认；已迁移不等于 SSE 已启用 |
+
+重启中断恢复缺陷已修复并复跑（重启健康后 0.243s 收敛、后续 Run 2.127s 启动、dispatch
+attempt=1、无重复派发），批量扫描饥饿也已改为 keyset 游标分页并有回归，T06 已按 spec
+§8.1 复核通过；第二 API 仍属首版不支持范围。目标
+代理的 SSE 压缩与单实例约束已由 Caddy 2.11.9 实测确认。最后才在目标环境执行迁移和启用；
+实际启用按用户届时指令单独记录。T06 状态记为复核通过，但 SSE 仍未启用。
+
+2026-11-21 已在隔离库完成 §6.4 epoch 轮换演练：旧游标在 head 回退后先 400、重新增长
+后 200（缺陷重现），轮换后始终 410，新快照为新 epoch:0，旧 epoch 130 行事件保留，
+身份 hash 一致（仅覆盖旧序号 1—100 的部分字段），封存 `notified_at` 10 条；记录见 T07 §6.5 与
+`evidence/2026-11-21-rerun/epoch-drill/`。该轮使用合成事件；真实备份恢复窗口与逐空间
+轮换的现场核对见下段。
+
+2026-11-21 现场核对：业务库 `apodex` 为 PostgreSQL 18.6，legacy
+`0025_session_cash_link`（与仓库 head 一致）、可选 `sl_0004_recovery`，事件表未安装；
+发布前备份 `apodex-20261121T120727Z.dump`（56,182,638 字节，sha256 `b6fcf823…e5e0`，
+`pg_restore --list` 381 项）已归档。备份恢复到 `apodex_t07_drill` 后行数一致，完成
+`sl_0004 → sl_0006` 升级、`downgrade sl_0005_controls` 回退与再次升级；真实恢复空间
+`fda56a6f…` 完成 epoch 轮换（旧 `e8a60843…` → 新 `f7894b10…`，封存 0 条，`UPDATE 1`），
+隔离 API 18001 功能关闭冒烟通过后已停止。以上为迁移前状态；当时业务库未迁移、SSE 未
+启用，`SERVER_DEBUG=true`、`SERVER_MASTER_KEY` 未设置、Caddy 未运行、生产 Redis/命名
+空间/事件环境未显式配置，维护窗口与责任人待确认。迁移执行结果见下段。证据见 T07 §6.6 与
+`docs/spec/super-link-sse-t07/evidence/2026-11-21-release-check/`。
+
+同一日关闭状态网页冒烟 11 项通过（登录、Super-link 禁用态、刷新/深链、工作台、历史
+研究、执行/产物、监控、模式入口、浏览器日志），`release_decision=not_ready`；未覆盖
+启用后的协作、SSE、审批、暂停/停止/恢复与产物链路。发布安排新增两项门槛：主密钥
+切换会改变 Fernet 密钥，已有用户 LLM 凭据需重新保存或迁移并验证模型连接（否则提交
+503）；定时备份、事件容量/通知积压监控、迁移失败处置与恢复窗口仍需完成，一次备份/
+恢复成功不能替代。发布顺序确定为：补齐配置与凭据处理 → 确认窗口并重新备份 → 迁移与
+代理部署 → 正式入口端到端冒烟 → 决定启用。证据见
+`docs/spec/super-link-sse-t07/evidence/2026-11-21-web-smoke/web-smoke.json`。
+
+2026-11-21 正式库迁移已按上述顺序执行至“迁移与代理部署”：
+
+- 停服前无 queued/running Run；窗口备份 `apodex-20261121T152541Z-pre-migration.dump`
+  （56,188,880 字节，sha256 `6dba8f7c…359a`，381 项）。
+- 主密钥由仓库默认值切换为独立随机值，`SERVER_DEBUG=false`；167 条 / 9 用户 LLM 凭据
+  在单事务内重加密，新密钥与应用配置均可解密 167/167。
+- legacy 保持 `0025_session_cash_link`；可选迁移 `sl_0004_recovery → sl_0006_events`，
+  事件头 1、事件 0；Redis `127.0.0.1:6379/0`、命名空间 `super-link:v1`、事件环境 `prod`
+  已显式写入。
+- 单 API 启动，`/healthz`、`/readyz` 200，协作路由 404 `super_link_disabled`；
+  Caddy 2.6.2 以 `deploy/Caddyfile.host` 监听 `:8080`，前端/SPA/API 代理与 SSE
+  响应头通过。
+- `SERVER_SUPER_LINK_ENABLED` 保持 false；真实模型调用、登录后冒烟、TLS/域名、定时
+  备份与积压监控、迁移失败处置/恢复窗口仍待完成。证据见
+  `docs/spec/super-link-sse-t07/evidence/2026-11-21-release-migration/`。
+
+2026-11-22 按用户授权做测试性启用：打开 `SERVER_SUPER_LINK_ENABLED=true` 并优雅重启单
+API，用于 `:8080` 登录后的页面验收；协作路由由 404 变为 401，事件账本仍为 0，未新增
+备份。该状态不记为正式上线，测完可按同一路径关闭回退。证据见
+`docs/spec/super-link-sse-t07/evidence/2026-11-22-super-link-enable-test/`。
+
+2026-11-21 迁移后复核：T07 §6.9 已只读确认 `sl_0006_events`、事件头 1、通知积压 0，
+并准备 API/Caddy 用户服务模板与事件容量/积压观测 SQL；模板校验通过但未安装，观测未
+定时化。用户服务 `Linger=no`，WSL 宿主启动机制也待核对。8080 独立入口已打开，等待
+用户登录后执行真实模型与归档验收；SSE 仍关闭。共享 Redis 仅有键/频道隔离；宿主 Caddy
+固定 HTTP 8080，仅设置域名变量不会启用 TLS。证据见 T07 `2026-11-21-post-migration-smoke/`。
+
+2026-11-21 复核修正：同一业务库只允许一个正常 API（启动孤儿回收与 Super-link 开关
+无关）；API 重启可能真实中断 Run，发布步骤要求暂停/收尾或记录中断，终态以持久化
+结果为准；备份恢复或回退到不产事件版本后重新启用必须先轮换 epoch、保留旧事件并
+验证旧游标 410，轮换未演练通过时阻断重新启用。复核修正二补充：轮换 SQL 不自动
+提交，必须核对事件头恰好更新一行；旧事件身份与业务内容不变，仅允许封存
+`notified_at`，并记录封存数量与原因，封存不代表发布成功。

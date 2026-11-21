@@ -864,6 +864,57 @@ class _SlowConsumer(Exception):
     pass
 
 
+_CLOSE_COUNTERS = {
+    "max_age": "sse.max_age_closed",
+    "slow": "sse.slow_closed",
+    "auth": "sse.auth_revoked",
+}
+
+
+class CloseState:
+    """First close cause wins; the counter is incremented once at teardown.
+
+    The producer, the response loop and the HTTP deadline can all end the same
+    stream.  Marking instead of counting keeps the cause explicit without
+    double counting when two layers observe the same close.  ``count`` is
+    idempotent and is called from both teardown points: a deadline that
+    cancels the body iterator may resolve it before the response layer marks
+    the cause, so the later caller must be able to record the cause the
+    earlier one could not.
+    """
+
+    __slots__ = ("_counted", "deadline", "reason")
+
+    def __init__(self) -> None:
+        self.reason: str | None = None
+        self.deadline: float | None = None
+        self._counted = False
+
+    def mark(self, reason: str) -> None:
+        if self.reason is None:
+            self.reason = reason
+
+    def resolve(self) -> str | None:
+        """Attribute an otherwise unmarked teardown at the deadline to max age."""
+        if (
+            self.reason is None
+            and self.deadline is not None
+            and time.monotonic() >= self.deadline
+        ):
+            self.reason = "max_age"
+        return self.reason
+
+    def count(self) -> None:
+        """Increment the resolved cause once; stay silent while unmarked."""
+        if self._counted:
+            return
+        counter = _CLOSE_COUNTERS.get(self.resolve() or "")
+        if counter is None:
+            return
+        self._counted = True
+        observability.inc(counter)
+
+
 async def _still_authorized(user_id: uuid.UUID, space_id: uuid.UUID) -> bool:
     try:
         async with store.get_sessionmaker()() as session:
@@ -902,6 +953,7 @@ async def _produce(
     user_id: uuid.UUID,
     space_id: uuid.UUID,
     after: str,
+    close_state: CloseState,
 ) -> None:
     cfg = get_config()
     cursor = after
@@ -977,13 +1029,13 @@ async def _produce(
                     return
                 last_sent = time.monotonic()
     except _Expired:
-        observability.inc("sse.max_age_closed")
+        close_state.mark("max_age")
         await buffer.terminate()
     except _AuthLost:
-        observability.inc("sse.auth_revoked")
+        close_state.mark("auth")
         await buffer.terminate(control_frame(AUTH_REQUIRED_EVENT, "auth_lost"))
     except _SlowConsumer:
-        observability.inc("sse.slow_closed")
+        close_state.mark("slow")
         await buffer.terminate()
     except CollaborationError as exc:
         code = str(exc)
@@ -992,7 +1044,7 @@ async def _produce(
                 control_frame(RESYNC_REQUIRED_EVENT, "cursor_expired")
             )
         elif code == "not_found":
-            observability.inc("sse.auth_revoked")
+            close_state.mark("auth")
             await buffer.terminate(control_frame(AUTH_REQUIRED_EVENT, "auth_lost"))
         else:
             await buffer.terminate(
@@ -1075,8 +1127,10 @@ async def event_stream(
     after: str,
     lease: ConnectionLease,
     session_ids: Sequence[uuid.UUID] = (),
+    close_state: CloseState | None = None,
 ) -> AsyncIterator[str]:
     cfg = get_config()
+    close_state = close_state if close_state is not None else CloseState()
     buffer = FrameBuffer(
         max_frames=cfg.super_link_sse_buffer_frames,
         max_bytes=cfg.super_link_sse_buffer_bytes,
@@ -1089,6 +1143,7 @@ async def event_stream(
             user_id=user_id,
             space_id=space_id,
             after=after,
+            close_state=close_state,
         )
     )
     preview_subscription: sl_output.OutputSubscription | None = None
@@ -1120,6 +1175,9 @@ async def event_stream(
     finally:
         observability.inc("sse.closed")
         observability.inc("sse.active_total", -1)
+        # The response layer may mark the cause after this teardown; counting
+        # is idempotent so whichever layer sees it last records it exactly once.
+        close_state.count()
         producer.cancel()
         if preview_producer is not None:
             preview_producer.cancel()

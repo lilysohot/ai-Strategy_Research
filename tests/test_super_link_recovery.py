@@ -451,6 +451,202 @@ async def test_orphan_abandonment_requires_host_process_evidence_and_never_publi
         assert await session.scalar(select(func.count()).select_from(sl.SuperLinkOutbox)) == 0
 
 
+async def test_stranded_finalization_auto_converges_only_with_gone_worker_group(case):
+    sessions, uid, pair = case
+    bound = await make_run(sessions, uid, pair, status="running")
+    await runtime.prepare(bound.run_id, None)
+    registered = await runtime.register_from_worker(
+        bound.run_id,
+        {
+            "recipient_id": str(pair.single_id),
+            "registration_key": str(uuid.uuid4()),
+            "content": {"body": "must stay unpublished"},
+        },
+    )
+    next_bound = await make_run(sessions, uid, pair, status="queued")
+    async with sessions.begin() as session:
+        orphan = await session.get(store.Run, bound.run_id)
+        orphan.status, orphan.finished_at = "failed", datetime.now(UTC)
+
+    # Identity not captured yet: nothing proves the worker is gone.
+    await worker.converge_orphan_finalizations()
+    async with sessions() as session:
+        row = await session.get(sl.SuperLinkFinalization, bound.run_id)
+        assert row.state == "executing" and row.error_code == "worker_exit_unverified"
+        queued = await session.get(store.Run, next_bound.run_id)
+        assert await coordination.fifo_blocked(session, queued)
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print('ready', flush=True); sys.stdin.read()",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        await process.stdout.readline()
+        identity = process_witness.capture(process.pid)
+        assert identity is not None
+        async with sessions.begin() as session:
+            (await session.get(sl.SuperLinkFinalization, bound.run_id)).process_identity = identity
+        await worker.converge_orphan_finalizations()
+        async with sessions() as session:
+            row = await session.get(sl.SuperLinkFinalization, bound.run_id)
+            assert row.state == "executing" and row.error_code == "worker_exit_unverified"
+            queued = await session.get(store.Run, next_bound.run_id)
+            assert await coordination.fifo_blocked(session, queued)
+    finally:
+        process.stdin.close()
+        await process.wait()
+
+    await worker.converge_orphan_finalizations()
+    async with sessions() as session:
+        row = await session.get(sl.SuperLinkFinalization, bound.run_id)
+        assert row.state == "failed"
+        assert row.error_code == "worker_exit_unobserved"
+        assert row.worker_exited_at is None
+        queued = await session.get(store.Run, next_bound.run_id)
+        assert not await coordination.fifo_blocked(session, queued)
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvent)
+                .where(
+                    sl.SuperLinkEvent.change_key
+                    == f"finalization:{bound.run_id}:converge:failed"
+                )
+            )
+            == 1
+        )
+
+    # Repeated convergence and a late exit witness must not resurrect publication.
+    await worker.converge_orphan_finalizations()
+    await runtime.witness_exit(bound.run_id, 0)
+    assert not await runtime.finalize(bound.run_id)
+    async with sessions() as session:
+        assert (await session.get(sl.SuperLinkFinalization, bound.run_id)).state == "failed"
+        assert (
+            await session.get(sl.SuperLinkMessage, uuid.UUID(registered["message_id"]))
+        ).state == "registered"
+        assert await session.scalar(select(func.count()).select_from(sl.SuperLinkOutbox)) == 0
+
+
+async def test_convergence_sweeps_past_a_full_page_of_blocked_rows(case):
+    sessions, uid, pair = case
+    other_uid, other = await seed_pair(sessions)
+
+    blocked = [uuid.UUID(int=10_000 + index) for index in range(50)]
+    target_id = uuid.UUID(int=20_000)
+    async with sessions.begin() as session:
+        for run_id in blocked:
+            session.add(
+                store.Run(
+                    id=run_id,
+                    session_id=other.team_session_id,
+                    user_id=other_uid,
+                    status="failed",
+                    pipeline_id="agent_team",
+                    prompt="Stranded finalization before the recoverable row",
+                    run_dir="unused-test-directory",
+                    finished_at=datetime.now(UTC),
+                )
+            )
+            session.add(sl.SuperLinkFinalization(run_id=run_id, state="executing"))
+        session.add(
+            store.Run(
+                id=target_id,
+                session_id=pair.team_session_id,
+                user_id=uid,
+                status="running",
+                pipeline_id="agent_team",
+                prompt="Recoverable finalization after a full blocked page",
+                run_dir="unused-test-directory",
+            )
+        )
+    await runtime.prepare(target_id, None)
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print('ready', flush=True); sys.stdin.read()",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        await process.stdout.readline()
+        identity = process_witness.capture(process.pid)
+        assert identity is not None
+    finally:
+        process.stdin.close()
+        await process.wait()
+    assert process_witness.group_is_gone(identity)
+    queued = await make_run(sessions, uid, pair, status="queued")
+    async with sessions.begin() as session:
+        (await session.get(sl.SuperLinkFinalization, target_id)).process_identity = identity
+        target = await session.get(store.Run, target_id)
+        target.status, target.finished_at = "failed", datetime.now(UTC)
+    async with sessions() as session:
+        assert await coordination.fifo_blocked(session, await session.get(store.Run, queued.run_id))
+
+    # One pass must move the cursor past a full page of permanently blocked
+    # rows instead of starving everything sorted after them.
+    await worker.converge_orphan_finalizations()
+    async with sessions() as session:
+        row = await session.get(sl.SuperLinkFinalization, target_id)
+        assert (row.state, row.error_code, row.worker_exited_at) == (
+            "failed",
+            "worker_exit_unobserved",
+            None,
+        )
+        for run_id in blocked:
+            blocked_row = await session.get(sl.SuperLinkFinalization, run_id)
+            assert (blocked_row.state, blocked_row.error_code) == (
+                "executing",
+                "worker_exit_unverified",
+            )
+        assert not await coordination.fifo_blocked(
+            session, await session.get(store.Run, queued.run_id)
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvent)
+                .where(sl.SuperLinkEvent.change_key.like("%:converge:blocked"))
+            )
+            == 50
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvent)
+                .where(sl.SuperLinkEvent.change_key.like("%:converge:failed"))
+            )
+            == 1
+        )
+
+    # A second pass revisits the blocked rows without duplicating changes.
+    await worker.converge_orphan_finalizations()
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvent)
+                .where(sl.SuperLinkEvent.change_key.like("%:converge:blocked"))
+            )
+            == 50
+        )
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvent)
+                .where(sl.SuperLinkEvent.change_key.like("%:converge:failed"))
+            )
+            == 1
+        )
+
+
 async def test_owner_api_status_privacy_recovery_and_disabled_isolation(case, monkeypatch):
     sessions, uid, pair = case
     mid, _ = await deliver(sessions, uid, pair)

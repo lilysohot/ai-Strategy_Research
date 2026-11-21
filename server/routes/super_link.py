@@ -212,14 +212,21 @@ class SSEStreamingResponse(StreamingResponse):
         *,
         send_timeout: float,
         max_age: float,
+        close_state: stream.CloseState,
         **kwargs: Any,
     ) -> None:
         super().__init__(content, **kwargs)
         self._send_timeout = send_timeout
         self._max_age = max_age
+        self._close_state = close_state
 
     async def stream_response(self, send: Send) -> None:
         deadline = time.monotonic() + self._max_age
+        # Publish the deadline first so a close caused by this timeout is
+        # attributable even when cancellation reaches the generator before
+        # this handler. Both teardown points count idempotently, so whichever
+        # observes the resolved cause last records it exactly once.
+        self._close_state.deadline = deadline
         wrapped = _DeadlineSend(
             send, send_timeout=self._send_timeout, deadline=deadline
         )
@@ -231,7 +238,12 @@ class SSEStreamingResponse(StreamingResponse):
                 super().stream_response(wrapped), timeout=self._max_age
             )
         except TimeoutError:
-            logger.warning("super-link SSE exceeded its maximum lifetime")
+            # A blocked send that fails before the total deadline is a slow
+            # consumer; at or after the deadline it is the max-age close.
+            self._close_state.mark(
+                "max_age" if time.monotonic() >= deadline else "slow"
+            )
+            logger.warning("super-link SSE exceeded a send or lifetime deadline")
             if wrapped.started:
                 # Still emit the terminal marker so a responsive server can
                 # finish the response; a genuinely stuck send is abandoned.
@@ -251,6 +263,9 @@ class SSEStreamingResponse(StreamingResponse):
             if aclose is not None:
                 with contextlib.suppress(Exception):
                     await aclose()
+            # The deadline can cancel the body iterator before this layer marks
+            # the cause, so the response teardown is the final counting point.
+            self._close_state.count()
 
 
 async def _space_cursor(session: AsyncSession, space_id: uuid.UUID) -> str | None:
@@ -428,6 +443,7 @@ async def space_events(
             429, "too_many_connections", headers={"Retry-After": "5"}
         )
     cfg = get_config()
+    close_state = stream.CloseState()
     return SSEStreamingResponse(
         stream.event_stream(
             user_id=user.id,
@@ -435,12 +451,14 @@ async def space_events(
             after=after,
             lease=lease,
             session_ids=session_ids,
+            close_state=close_state,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         background=BackgroundTask(lease.release),
         send_timeout=cfg.super_link_sse_send_timeout_seconds,
         max_age=cfg.super_link_sse_max_age_seconds,
+        close_state=close_state,
     )
 
 

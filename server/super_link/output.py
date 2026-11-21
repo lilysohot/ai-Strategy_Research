@@ -233,8 +233,23 @@ def preview_items(payload: Any) -> list[PreviewItem]:
     return []
 
 
+def _canonical_run_id(run_id: Any) -> str:
+    """Use the snapshot's hyphenated UUID form for every preview reference.
+
+    Workers publish with ``Run.id.hex`` while snapshots serialise ``str(Run.id)``;
+    forwarding the raw producer string made the client index previews under an
+    ID that no run in the snapshot could match. Non-UUID ids are kept verbatim
+    for tests and synthetic producers.
+    """
+    text = str(run_id)
+    try:
+        return str(uuid.UUID(text))
+    except (AttributeError, TypeError, ValueError):
+        return text
+
+
 def _with_run_id(run_id: Any, items: list[PreviewItem]) -> list[PreviewItem]:
-    normalized = str(run_id)
+    normalized = _canonical_run_id(run_id)
     return [
         PreviewItem(run_id=normalized, kind=item.kind, data=item.data)
         for item in items
