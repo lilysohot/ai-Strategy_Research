@@ -150,6 +150,8 @@ def prepare_delivery_manifest(
         raise ValueError(
             "Corpus-backed prose requires corpus_conclusions with id, exact report_quote and "
             "evidence:[{evidence_ref}]. Only exact observed filename/document_title/date values "
-            "may omit the manifest. Do not append source-content claims to an identity answer."
+            "may omit the manifest. Do not append source-content claims to an identity answer. "
+            "If this answer uses no corpus source at all, pass corpus_conclusions: [] explicitly "
+            "and cite web sources by URL; never use a job ID, sref: or web hash as a corpus ref."
         )
     return None

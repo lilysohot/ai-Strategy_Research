@@ -1,0 +1,60 @@
+.researcher-console {
+  color:var(--text); background:var(--bg-input); outline:none;
+  --terminal-accent:var(--ok);
+}
+.researcher-console:focus-visible { box-shadow:inset 0 0 0 2px var(--terminal-accent) }
+.terminal-single { --terminal-accent:#7fb5c6 }
+.terminal-inspector { --terminal-accent:var(--warning) }
+:global([data-theme='light'] .terminal-single) { --terminal-accent:#45788b }
+.console-heading { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:20px 28px 16px }
+.console-identity,.console-actions { display:flex; align-items:center; gap:14px }
+.console-icon { display:grid; place-items:center; width:42px; height:42px; color:var(--terminal-accent); background:var(--bg-raised); border:1px solid var(--line); border-radius:10px; font:18px ui-monospace,monospace }
+.console-eyebrow { font:9px ui-monospace,Consolas,monospace; letter-spacing:2px; color:var(--muted) }
+h2 { font-size:17px; font-weight:500; margin:5px 0 0; letter-spacing:1px }
+.console-status { display:flex; align-items:center; gap:9px; font-size:11px; color:var(--terminal-accent) }
+.needs-attention .console-status { color:var(--warning) }
+.signal { display:flex; align-items:end; gap:2px; height:13px }
+.signal i { width:3px; height:5px; background:currentColor; border-radius:1px }
+.signal i:nth-child(2) { height:11px }.signal i:nth-child(3) { height:8px }
+.is-working .signal i { animation:signal 1.2s ease-in-out infinite alternate }
+.is-working .signal i:nth-child(2) { animation-delay:-.4s }.is-working .signal i:nth-child(3) { animation-delay:-.8s }
+@keyframes signal { to { transform:scaleY(.4); opacity:.55 } }
+.console-fold { display:grid; place-items:center; width:32px; height:32px; border:1px solid var(--line); border-radius:50%; background:transparent; color:var(--muted); font-size:20px; cursor:pointer }
+.console-toolbar { display:flex; align-items:center; gap:12px; padding:0 28px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap }
+.console-toolbar label { font-size:11px; color:var(--muted) }
+.console-handoffs { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 16px; border-bottom:1px solid var(--line); font-size:11px; color:var(--muted) }
+select { font:inherit; font-size:12px; max-width:100%; min-width:0; padding:8px 12px; color:var(--text); background:var(--bg-raised); border:1px solid var(--line); border-radius:6px }
+.console-button { font:inherit; font-size:11px; color:var(--terminal-accent); background:transparent; border:1px solid var(--line); border-radius:6px; padding:7px 10px; cursor:pointer; transition:background .18s,border-color .18s }
+.console-button:hover,.console-fold:hover { background:var(--surface-hover); border-color:var(--terminal-accent) }
+.console-button:focus-visible,.console-fold:focus-visible,select:focus-visible { outline:2px solid var(--terminal-accent); outline-offset:2px }
+.console-viewport { height:360px; overflow:auto; overscroll-behavior:contain; padding:24px 28px; scrollbar-color:var(--line-strong) transparent; scrollbar-width:thin; overflow-anchor:none }
+.console-viewport:focus-visible { outline:2px solid var(--terminal-accent); outline-offset:-2px }
+.console-viewport :deep(.run-detail) { display:flex; flex-direction:column; padding:0 }
+.console-viewport :deep(.el-alert) { background:var(--bg-raised); margin-bottom:16px; padding:10px 12px; border:1px solid var(--line); border-radius:6px }
+.console-viewport :deep(.el-alert--warning) { color:var(--warning) }
+.console-viewport :deep(.el-alert--error) { color:var(--danger) }
+.console-viewport :deep(.el-alert__title) { font-size:11px; line-height:1.6 }
+.console-viewport :deep(.el-tag--info) { background:var(--bg-elevated); color:var(--muted); border-color:var(--line) }
+/* The terminal owns vertical scrolling; a nested archive scrollbar traps reading. */
+.console-viewport :deep(.timeline) { order:1; max-height:none; overflow:visible }
+.console-viewport :deep(.live-output) { order:2; margin:0; padding:0 0 0 18px; border:0; border-left:2px solid var(--terminal-accent); border-radius:0; background:transparent }
+.console-viewport :deep(.live-output__head) { margin-bottom:14px }
+.console-viewport :deep(.live-output__title) { font-size:11px; color:var(--terminal-accent); font-weight:500 }
+.console-viewport :deep(.live-output__hint) { font-size:10px; color:var(--muted) }
+.console-viewport :deep(.live-group) { margin-top:16px }
+.console-viewport :deep(.live-group__member) { background:var(--bg-elevated); color:var(--muted); font-size:10px; padding:3px 8px; border-radius:4px }
+.console-viewport :deep(.tl-content) { font-size:13px; line-height:1.85 }
+.console-notice { font-size:12px; line-height:1.7; padding:10px 28px; margin:0; color:var(--warning); border-bottom:1px solid var(--line) }
+.console-empty { text-align:center; padding:65px 8px; color:var(--muted) }.console-empty>span { font-size:26px; color:var(--terminal-accent) }.console-empty p { font-size:15px }.console-empty small { line-height:1.8 }
+.console-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:42px; padding:8px 28px; font-size:10px; color:var(--muted); border-top:1px solid var(--line) }
+.follow-dot { display:inline-block; width:5px; height:5px; border-radius:50%; background:var(--muted); margin-right:7px }.follow-dot.following { background:var(--terminal-accent) }
+.console-shortcut { font:9px ui-monospace,monospace; letter-spacing:1px; white-space:nowrap }
+@media(max-width:700px) {
+  .console-heading { padding:16px; align-items:start; flex-wrap:wrap; gap:12px }
+  .console-identity { gap:10px }.console-icon { width:34px; height:34px }.console-eyebrow { font-size:8px }h2 { font-size:15px }
+  .console-actions { margin-left:auto; gap:10px; flex-wrap:wrap }.console-status { max-width:140px; font-size:10px }
+  .console-toolbar { padding:0 16px 14px; gap:8px }.console-toolbar label { display:none }.console-toolbar select { width:100% }
+  .console-notice { padding:12px 16px }.console-viewport { padding:18px 16px; height:320px }
+  .console-footer { padding:10px 16px; flex-wrap:wrap }.archive-hint,.console-shortcut { display:none }
+}
+@media(prefers-reduced-motion:reduce) { .is-working .signal i { animation:none }.console-button { transition:none } }

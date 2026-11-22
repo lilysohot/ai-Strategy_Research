@@ -255,9 +255,10 @@ async def deliver_answer(
             Write content first, then copy each report_quote out of that exact text — never from
             a draft or a member report. If a rejection names corpus_manifest_anchor_mismatch,
             only those ids are wrong: resubmit the SAME content with corrected anchors.
-            Use original complete corpus tool refs (eref: or ce:). Required for corpus-backed
-            final prose; omit for web-only answers. URLs, job IDs and web hashes are not corpus
-            receipts. Never copy old report anchors. This binds citations, not a semantic PASS.
+            Use original complete corpus_fetch refs (ce:/cpage:/cmeta:). Required for
+            corpus-backed final prose; for a web-only answer pass [] explicitly (omit only when
+            no corpus tool ran). URLs, sref:, job IDs and web hashes are not corpus receipts.
+            Never copy old report anchors. This binds citations, not a semantic PASS.
             A pure file-identity answer — exact observed filename/document_title/date values and
             nothing else — may omit this field: the runtime binds their document identity
             automatically, and the delivery gate enforces the accepted shape.
@@ -437,12 +438,19 @@ async def deliver_answer(
         issues.append({"rule": "corpus_manifest_invalid", "detail": str(exc)})
     if issues:
         version = _store_candidate(scope, content, corpus_conclusions, items)
+        guidance = ""
+        if any(str(issue.get("rule", "")).startswith("corpus_manifest") for issue in issues):
+            guidance = (
+                " For corpus_manifest_invalid: every evidence_ref must be a corpus_fetch "
+                "ce:/cpage:/cmeta: receipt; sref:, job IDs and web hashes are not evidence. "
+                "For a web-only answer pass corpus_conclusions: [] explicitly."
+            )
         raise ValueError(
             f"Delivery preflight failed (candidate v{version} stored; no task disposition or "
             "final manifest has been committed). If only task dispositions, manifest entries "
             f"or anchors are wrong, resubmit with base_version={version} and omit content to "
             "reuse that body byte-for-byte. Pass revise_content=true only when the body itself "
-            "must change. Fix every listed issue together: "
+            f"must change.{guidance} Fix every listed issue together: "
             + json.dumps(issues, ensure_ascii=False)
         )
     try:
@@ -905,8 +913,11 @@ class TeamDeliveryObserver(BaseObserver):
             "and evidence:[{evidence_ref: full original tool reference}]. Bind the revised wording, "
             "not research drafts. Do not recopy source text. Omit claims you cannot support or "
             "state the gap explicitly; a citation manifest never upgrades failed semantic checks. "
-            "Only corpus-tool eref:/ce: receipts belong here. Cite web-only claims by URL in "
-            "content; never put a URL, web hash or job ID into corpus_conclusions.\n"
+            "Only corpus_fetch ce:/cpage:/cmeta: receipts belong here; sref: is a search alias, "
+            "not delivery evidence. Cite web-only claims by URL in content and leave them out of "
+            "the manifest. If the final answer uses no corpus source at all, pass "
+            "corpus_conclusions: [] explicitly; never put a URL, web hash or job ID into "
+            "corpus_conclusions.\n"
             if corpus_active
             else "Omit corpus_conclusions: no corpus evidence was acquired in this run. "
             "Cite web sources by URL in content. A web URL, hash or job ID is not a corpus receipt.\n"

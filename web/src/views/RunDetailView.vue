@@ -149,8 +149,12 @@ async function load() {
     } else {
       errorMsg.value = err instanceof ApiError ? err.message : '加载轨迹失败'
     }
-    records.value = []
-    completeness.value = null
+    // Keep already readable space output on a transient archive failure.
+    // Run changes clear the old records in the watcher before loading.
+    if (!props.liveMode || (err instanceof ApiError && err.status === 404)) {
+      records.value = []
+      completeness.value = null
+    }
   } finally {
     if (version === loadVersion) loading.value = false
   }
@@ -297,6 +301,9 @@ defineExpose({ load })
       show-icon
       :closable="false"
     />
+    <el-button v-if="errorMsg && liveMode" :loading="loading" @click="load">
+      重试加载归档
+    </el-button>
 
     <!--
       F06: completeness sits beside the records, not in place of them — a

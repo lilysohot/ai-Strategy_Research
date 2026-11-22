@@ -376,6 +376,7 @@ export function shouldPollRunDetail(input: {
 
 export function blockMemberLabel(block: LiveBlock): string {
   if (block.agent_kind === 'coordinator') return '主 Agent'
+  if (block.agent_kind === 'single') return '单 Agent'
   if (block.agent_kind === 'subagent') {
     return block.agent_id ? `成员 · ${block.agent_id}` : '成员'
   }

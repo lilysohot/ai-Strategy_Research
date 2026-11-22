@@ -503,12 +503,16 @@ async def deliveries(
 async def delivery_detail(
     space_id: uuid.UUID, message_id: uuid.UUID, user: store.User = Depends(get_current_user)
 ) -> dict:
-    async with store.get_sessionmaker()() as session:
+    # A verdict and its attempts must come from one committed snapshot, even
+    # when an inspection completes while this detail is being assembled.
+    async with stream.snapshot_session() as session:
         await _space(session, user, space_id)
         message = await session.get(sl.SuperLinkMessage, message_id)
         if message is None or message.space_id != space_id:
             raise HTTPException(404, "not_found")
-        return await management.delivery_status(session, message, detail=True)
+        result = await management.delivery_status(session, message, detail=True)
+        result["cursor"] = await _space_cursor(session, space_id)
+        return result
 
 
 @router.get("/spaces/{space_id}/runs")

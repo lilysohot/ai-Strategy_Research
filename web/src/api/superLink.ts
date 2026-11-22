@@ -23,13 +23,14 @@ export interface LinkRun {
 export interface Delivery {
   message_id: string; phase: string; sender_id: string; recipient_id: string
   request_id: string; revises_message_id: string | null; published_at: string | null
+  created_at?: string; cursor?: string
   goal_version?: number; content_sha256?: string
   content?: { body: string; requests_execution: boolean }
-  inspection: { verdict: string; explanation: string; attempts: number; limit: number; failure_kind: string | null } | null
+  inspection: { verdict: string; explanation: string; attempts: number; limit: number; failure_kind: string | null; state?: 'pending' | 'running' | 'recovering' | 'completed'; retry_at?: string | null; lease_until?: string | null } | null
   source_run: LinkRun | null; recipient_run: LinkRun | null
   feedback: { run: LinkRun | null; error: string | null } | null
   revisions?: string[]
-  attempts?: { number: number; verdict: string; explanation: string; started_at: string; finished_at: string | null; model_snapshot?: Record<string, unknown>; input?: Record<string, unknown>; failure_kind?: string | null }[]
+  attempts?: { number: number; verdict: string; explanation: string; started_at: string; finished_at: string | null; state?: 'running' | 'completed' | 'interrupted'; model_snapshot?: Record<string, unknown>; input?: Record<string, unknown>; failure_kind?: string | null }[]
 }
 export interface ControlCommand {
   action: 'pause' | 'stop' | 'resume' | 'continue'; idempotency_key: string
@@ -84,7 +85,7 @@ export const superLink = {
   }),
   runs: (id: string, after?: string) => request<Page<LinkRun>>(`${space(id)}/runs`, { query: { after, limit: 50, newest_first: 'true' } }),
   deliveries: (id: string, after?: string) => request<Page<Delivery>>(`${space(id)}/deliveries`, { query: { after, limit: 50, newest_first: 'true' } }),
-  delivery: (id: string, mid: string) => request<Delivery>(`${space(id)}/deliveries/${encodeURIComponent(mid)}`),
+  delivery: (id: string, mid: string, signal?: AbortSignal) => request<Delivery>(`${space(id)}/deliveries/${encodeURIComponent(mid)}`, { signal }),
   control: (id: string, body: ControlCommand) => request<Record<string, unknown>>(`${space(id)}/control`, { method: 'POST', body }),
   recover: (id: string, body: RecoveryCommand) => request<Record<string, unknown>>(`${space(id)}/recovery`, { method: 'POST', body }),
   recoveryActions: (id: string, after?: string) => request<Page<RecoveryRecord>>(`${space(id)}/recovery-actions`, { query: { after, limit: 50, newest_first: 'true' } }),

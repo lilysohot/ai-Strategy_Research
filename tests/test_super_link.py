@@ -112,6 +112,23 @@ async def test_round_trip_preserves_private_history_and_does_not_dispatch(case):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
+async def test_duplicate_reply_to_same_request_is_rejected(case):
+    sessions, uid, pair, binding = case
+    request = await published(sessions, binding, pair.single_id)
+    async with sessions.begin() as session:
+        await service.receive(session, request)
+    reply_binding = await make_run(sessions, uid, pair, role="single")
+    await published(sessions, reply_binding, pair.team_id, in_reply_to=request)
+    with pytest.raises(CollaborationError, match="delivery_already_registered"):
+        await registered(
+            sessions,
+            reply_binding,
+            pair.team_id,
+            in_reply_to=request,
+            content=DeliveryContent(body="A different reply"),
+        )
+
+
 @pytest.mark.parametrize("status", ["running", "queued", "failed", "stopped"])
 async def test_unfinished_or_failed_run_cannot_publish(case, status):
     sessions, uid, pair, _ = case

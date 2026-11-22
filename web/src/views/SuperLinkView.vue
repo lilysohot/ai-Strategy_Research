@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { runs as runsApi } from '../api'
@@ -10,6 +10,10 @@ import RunDetailView from './RunDetailView.vue'
 import ArtifactPanel from '../components/ArtifactPanel.vue'
 import SuperLinkControls from '../components/SuperLinkControls.vue'
 import SuperLinkStudio from '../components/SuperLinkStudio.vue'
+import SuperLinkRunTerminal from '../components/SuperLinkRunTerminal.vue'
+import SuperLinkInspector from '../components/SuperLinkInspector.vue'
+import { runRoleState, type RunRole, type StudioRole } from '../superLink/researcher'
+import { inspectorState } from '../superLink/inspector'
 import { useAuthStore } from '../stores/auth'
 import { useSpaceSync } from '../superLink/useSpaceSync'
 
@@ -62,7 +66,7 @@ const deliveries = computed(() => sync.value.deliveries.items)
 const pendingInterventions = computed(() => sync.value.pendingInterventions.items)
 const pendingTotal = computed(() => sync.value.pendingInterventions.total)
 const activeRunIds = computed(() => sync.value.activeRunIds)
-/** Live preview for the open run; the drawer owns the archive hand-off. */
+/** Fallback only for runs not owned by either persistent role terminal. */
 const selectedLive = computed(() => (selectedRun.value ? sync.value.live.runs[selectedRun.value] ?? null : null))
 const selectedRunActive = computed(() => {
   const id = selectedRun.value
@@ -72,6 +76,45 @@ const selectedRunActive = computed(() => {
   return activeRunIds.value.includes(id)
 })
 const peers = computed(() => sync.value.participants)
+const researcherPanel = ref<InstanceType<typeof SuperLinkRunTerminal> | null>(null)
+const singlePanel = ref<InstanceType<typeof SuperLinkRunTerminal> | null>(null)
+const inspectorPanel = ref<InstanceType<typeof SuperLinkInspector> | null>(null)
+const studio = ref<InstanceType<typeof SuperLinkStudio> | null>(null)
+const activeStation = ref<StudioRole | null>(null)
+const controlsSection = ref<HTMLElement | null>(null)
+const roleInput = computed(() => current.value ? {
+  space: current.value, participants: peers.value, runs: runs.value,
+  activeRunIds: activeRunIds.value, pending: pendingInterventions.value,
+  stale: sync.value.stale, history: sync.value.history,
+} : null)
+const researcher = computed(() => roleInput.value ? runRoleState(roleInput.value, 'team') : null)
+const single = computed(() => roleInput.value ? runRoleState(roleInput.value, 'single') : null)
+const inspector = computed(() => current.value ? inspectorState({ space: current.value, deliveries: deliveries.value, stale: sync.value.stale, history: sync.value.history }) : null)
+// Retain ownership even when a refreshed snapshot drops an older selected run.
+const selectedRunRole = ref<RunRole | null>(null)
+const selectedRoleTitle = computed(() => selectedRunRole.value === 'team' ? '研究员' : '跟进员')
+async function revealStation(role: StudioRole, runId?: string) {
+  activeStation.value = role
+  await nextTick()
+  if (role === 'team') researcherPanel.value?.open(runId)
+  else if (role === 'single') singlePanel.value?.open(runId)
+  else inspectorPanel.value?.open()
+}
+async function closeStation() {
+  const previous = activeStation.value
+  activeStation.value = null
+  await nextTick()
+  if (previous) studio.value?.focusStation(previous)
+}
+function toggleStation(role: StudioRole) {
+  if (activeStation.value === role) void closeStation()
+  else void revealStation(role)
+}
+function returnToTerminal() {
+  runOpen.value = false
+  if (selectedRunRole.value) void revealStation(selectedRunRole.value, selectedRun.value ?? undefined)
+}
+function showApprovals() { controlsSection.value?.focus() }
 const updatedAt = computed(() => sync.value.updatedAt ? new Date(sync.value.updatedAt).toLocaleTimeString('zh-CN') : '')
 const detailLoading = computed(() => sync.value.status === 'loading' || sync.value.status === 'resyncing')
 const error = computed(() => spaceId.value
@@ -177,16 +220,24 @@ async function inspectDelivery(id: string) {
     if (ticket === detailEpoch && pageEpoch === epoch) selected.value = result
   } catch (e) { if (ticket === detailEpoch && pageEpoch === epoch) detailError.value = message(e) }
 }
-async function inspectRun(id: string) {
+async function inspectRun(id: string, fromRole?: RunRole) {
   const ticket = ++runEpoch
   const pageEpoch = epoch
+  const knownRole = researcher.value?.runs.some(r => r.run_id === id) ? 'team' : single.value?.runs.some(r => r.run_id === id) ? 'single' : null
+  selectedRunRole.value = fromRole ?? knownRole ?? (selectedRun.value === id ? selectedRunRole.value : null)
   selectedRun.value = id; answer.value = ''; runError.value = ''; runOpen.value = true
+  if (selectedRunRole.value) {
+    activeStation.value = selectedRunRole.value
+    const terminal = selectedRunRole.value === 'team' ? researcherPanel : singlePanel
+    terminal.value?.open(id)
+  }
   try {
     const result = await runsApi.get(id)
     if (ticket === runEpoch && pageEpoch === epoch) answer.value = result.final_answer ?? ''
   } catch (e) { if (ticket === runEpoch && pageEpoch === epoch) runError.value = message(e) }
 }
 watch(spaceId, () => {
+  activeStation.value = null
   epoch++
   listError.value = ''
   disabled.value = false
@@ -230,7 +281,19 @@ onUnmounted(() => { epoch++ })
         <div class="sl-budget"><span class="sl-eyebrow">自动跟进</span><p><strong>{{ current.automatic_budget?.used ?? '—' }}</strong><span> / {{ current.automatic_budget?.limit ?? '—' }} 轮</span></p></div>
       </section>
     </template>
-    <SuperLinkStudio v-if="!disabled && (!spaceId || current)" :space="current" :runs="runs" :deliveries="deliveries" :stale="sync.stale" :history="sync.history" />
+    <SuperLinkStudio v-if="!disabled && (!spaceId || current)" ref="studio" :space="current" :participants="peers" :researcher="researcher" :single="single" :inspector="inspector" :active-station="activeStation" :runs="runs" :deliveries="deliveries" :stale="sync.stale" :history="sync.history" @open-station="toggleStation">
+      <template #terminal>
+        <div v-show="activeStation === 'team'" id="team-terminal"><SuperLinkRunTerminal v-if="spaceId && researcher" :key="spaceId" ref="researcherPanel" role="team"
+          :state="researcher" :deliveries="deliveries" :live="sync.live" :active-run-ids="activeRunIds" :stale="sync.stale" :history="sync.history" :expanded="activeStation === 'team'"
+          @close="closeStation" @archive-loaded="acknowledgeArchive" @inspect="inspectRun($event, 'team')" @delivery="inspectDelivery" @approvals="showApprovals" /></div>
+        <div v-show="activeStation === 'inspector'" id="inspector-terminal"><SuperLinkInspector v-if="spaceId && inspector" :key="spaceId" ref="inspectorPanel"
+          :space-id="spaceId" :state="inspector" :expanded="activeStation === 'inspector'" :stale="sync.stale" :history="sync.history"
+          @close="closeStation" @inspect="inspectDelivery" @recovery="showApprovals" /></div>
+        <div v-show="activeStation === 'single'" id="single-terminal"><SuperLinkRunTerminal v-if="spaceId && single" :key="spaceId" ref="singlePanel" role="single"
+          :state="single" :deliveries="deliveries" :live="sync.live" :active-run-ids="activeRunIds" :stale="sync.stale" :history="sync.history" :expanded="activeStation === 'single'"
+          @close="closeStation" @archive-loaded="acknowledgeArchive" @inspect="inspectRun($event, 'single')" @delivery="inspectDelivery" @approvals="showApprovals" /></div>
+      </template>
+    </SuperLinkStudio>
 
     <template v-if="!spaceId && !disabled">
       <header class="sl-section-heading"><div><span class="sl-eyebrow">YOUR WORKSPACES</span><h2>协作空间</h2></div><span class="sl-muted">{{ spaces.length }} 个已加载</span></header>
@@ -247,10 +310,12 @@ onUnmounted(() => { epoch++ })
     </template>
 
     <template v-if="spaceId && current">
-      <SuperLinkControls :key="current.space_id" :space="current" :runs="runs" :deliveries="deliveries"
+      <div ref="controlsSection" tabindex="-1" aria-label="协作审批与控制">
+      <SuperLinkControls :key="current.space_id" :space="{ ...current, participants: peers }" :runs="runs" :deliveries="deliveries"
         :pending="pendingInterventions" :pending-total="pendingTotal" :active-run-ids="activeRunIds"
         :actions="sync.actions.items" :actions-next="sync.actions.next_after"
         @changed="refreshNow" @more-actions="moreActions" />
+      </div>
       <header class="sl-section-heading"><div><span class="sl-eyebrow">SESSION ACTIVITY</span><h2>工作记录</h2></div><span v-if="updatedAt" class="sl-muted">{{ error ? '上次更新' : '状态更新于' }} {{ updatedAt }}</span></header>
       <section class="sl-peers" aria-label="参与方会话">
         <article v-for="peer in peers" :key="peer.participant_id" class="sl-peer">
@@ -305,7 +370,8 @@ onUnmounted(() => { epoch++ })
       <el-button v-if="selectedRun" @click="inspectRun(selectedRun!)">刷新成果</el-button>
       <details><summary>运行模型与收尾状态</summary><pre class="sl-pre">{{ JSON.stringify(runs.find(r => r.run_id === selectedRun), null, 2) }}</pre></details>
       <ArtifactPanel :run-id="selectedRun" />
-      <RunDetailView
+      <el-button v-if="selectedRunRole" @click="returnToTerminal">返回{{ selectedRoleTitle }}终端查看输出</el-button>
+      <RunDetailView v-else
         :run-id="selectedRun"
         :active="runOpen"
         :live="selectedLive"

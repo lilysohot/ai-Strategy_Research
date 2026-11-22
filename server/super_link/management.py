@@ -473,11 +473,23 @@ async def delivery_status(
         "goal_version": message.goal_version,
         "content_sha256": message.content_sha256,
         "published_at": _time(message.published_at),
+        "created_at": _time(message.created_at),
         "received_at": _time(receipt.received_at) if receipt else None,
         "transport_error": outbox.error_code if outbox else None,
         "source_run": source,
         "recipient_run": recipient_run,
         "inspection": {
+            # Separate the inspection lifecycle from its verdict. "incomplete"
+            # is also the placeholder while the model is still evaluating.
+            "state": (
+                "running"
+                if review.lease_until and review.lease_until.replace(tzinfo=UTC) > datetime.now(UTC)
+                else "recovering"
+                if review.lease_until
+                else "pending"
+                if review.attempt_count == 0 and review.explanation == "inspection_pending"
+                else "completed"
+            ),
             "verdict": review.verdict,
             "explanation": review.explanation,
             "failure_kind": review.failure_kind,
@@ -517,6 +529,15 @@ async def delivery_status(
                 "failure_kind": a.failure_kind,
                 "started_at": _time(a.started_at),
                 "finished_at": _time(a.finished_at),
+                "state": (
+                    "completed"
+                    if a.finished_at
+                    else "running"
+                    if review
+                    and a.number == review.attempt_count
+                    and result["inspection"]["state"] == "running"
+                    else "interrupted"
+                ),
             }
             for a in await session.scalars(
                 select(sl.SuperLinkReviewAttempt)

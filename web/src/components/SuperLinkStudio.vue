@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { Space, LinkRun, Delivery } from '../api/superLink'
+import { computed, ref } from 'vue'
+import type { Space, LinkRun, Delivery, Participant } from '../api/superLink'
+import type { ResearcherState, StudioRole } from '../superLink/researcher'
+import type { InspectorState } from '../superLink/inspector'
 import { linkLabel } from '../utils/superLink'
 
 const props = defineProps<{
@@ -9,7 +11,15 @@ const props = defineProps<{
   deliveries?: Delivery[]
   stale?: boolean
   history?: boolean
+  participants?: Participant[]
+  researcher?: ResearcherState | null
+  single?: ResearcherState | null
+  inspector?: InspectorState | null
+  activeStation?: StudioRole | null
 }>()
+const emit = defineEmits<{ openStation: [role: StudioRole] }>()
+const room = ref<HTMLElement | null>(null)
+defineExpose({ focusStation: (role: StudioRole) => room.value?.querySelector<HTMLButtonElement>(`[data-agent="${role}"] .station-open`)?.focus({ preventScroll: true }) })
 
 // The inspector visualizes the existing side-check, not a third participant/session.
 const stations = computed(() => [
@@ -17,6 +27,11 @@ const stations = computed(() => [
   { id: 'inspector', name: 'Inspector', title: '核查员', task: '独立核查 · 反馈补正', number: '02', screen: 'REVIEW', color: 'amber' },
   { id: 'single', name: 'Single', title: '跟进员', task: '承接交付 · 持续跟进', number: '03', screen: 'FOLLOW UP', color: 'blue' },
 ].map(station => {
+  const state = station.id === 'team' ? props.researcher : station.id === 'single' ? props.single : props.inspector
+  if (state) return {
+    ...station, status: state.label, working: state.working,
+    attention: state.attention,
+  }
   let status = '等待任务'
   let working = false
   let attention = false
@@ -32,7 +47,7 @@ const stations = computed(() => [
       status = inspecting ? '正在核查' : blocked ? linkLabel(blocked.phase)
         : waiting ? '等待核查' : checked ? `核查：${linkLabel(checked.inspection!.verdict)}` : '等待交付'
     } else {
-      const peer = props.space.participants?.find(p => p.role === station.id)
+      const peer = (props.participants ?? props.space.participants)?.find(p => p.role === station.id)
       const records = (props.runs ?? []).filter(r => r.session_id === peer?.session_id)
       const running = records.find(r => r.status === 'running')
       const queued = records.find(r => r.status === 'queued')
@@ -75,7 +90,7 @@ const pixels = sprite.flatMap((row, y) => [...row].flatMap((color, x) => color =
 </script>
 
 <template>
-  <section class="studio" aria-label="三位 Agent 协作工作室">
+  <section ref="room" class="studio" :class="{ 'studio--expanded': activeStation }" aria-label="三位 Agent 协作工作室">
     <header class="studio-top">
       <div class="studio-sign"><span class="pixel-mark" aria-hidden="true">▦</span> AGENT STUDIO <span class="studio-edition">/ 共同目标，独立思考</span></div>
       <span class="studio-live"><i :class="{ live: space && !stale && !history }" />{{ stale ? '等待同步' : history ? '历史记录' : space ? '协作现场' : '协作流程预览' }}</span>
@@ -83,7 +98,7 @@ const pixels = sprite.flatMap((row, y) => [...row].flatMap((color, x) => color =
     <div class="studio-room">
       <div class="room-decor" aria-hidden="true"><span>RESEARCH TOGETHER.</span><div class="wall-window"><i /><i /><i /><i /></div><span class="wall-clock">◷</span></div>
       <div class="stations">
-        <article v-for="station in stations" :key="station.id" class="station" :class="[station.color, { working: station.working }]" :data-agent="station.id">
+        <article v-for="station in stations" :key="station.id" class="station" :class="[station.color, { working: station.working, selected: station.id === activeStation }]" :data-agent="station.id">
           <div class="station-label"><span>{{ station.number }} / {{ station.name }}</span><span class="station-status" :class="{ attention: station.attention }"><i />{{ station.status }}</span></div>
           <svg class="workstation" viewBox="0 0 240 160" shape-rendering="crispEdges" aria-hidden="true">
             <!-- Floor shadows, chair and the rear edge of the shared desk. -->
@@ -118,15 +133,23 @@ const pixels = sprite.flatMap((row, y) => [...row].flatMap((color, x) => color =
             <template v-if="station.id === 'inspector'"><path d="M207 88H226V101H207Z" fill="#d8cba8" /><path d="M207 91H226V94H207ZM207 97H226V100H207Z" fill="#9a8666" /></template>
             <text x="76" y="125" text-anchor="middle" fill="var(--scene-ink)" font-size="6" font-family="monospace" letter-spacing="1">{{ station.screen }}</text>
           </svg>
-          <footer class="station-caption"><h3>{{ station.title }}</h3><p>{{ station.task }}</p></footer>
+          <footer class="station-caption"><h3>{{ station.title }}</h3><p>{{ station.task }}</p>
+            <button v-if="researcher" class="station-open" :aria-expanded="station.id === activeStation" :aria-controls="`${station.id}-terminal`" @click="emit('openStation', station.id as StudioRole)"><span class="terminal-glyph" aria-hidden="true">&gt;_</span>{{ station.id === activeStation ? '收起' : '打开' }}{{ station.title }}终端<span class="station-chevron" aria-hidden="true">⌄</span></button>
+          </footer>
         </article>
       </div>
     </div>
+    <Transition name="terminal-unfold">
+      <div v-show="activeStation" class="studio-terminal">
+        <div class="terminal-inner"><slot name="terminal" /></div>
+      </div>
+    </Transition>
     <footer class="studio-bottom"><span><i class="route-dot" /> Team 研究 <b>→</b> 独立核查 <b>→</b> Single 跟进</span><span>交付连接记忆，反馈推动下一轮</span></footer>
   </section>
 </template>
 
 <style scoped>
+.station-open{margin-top:12px;border:1px solid var(--scene-line);background:transparent;color:var(--agent-bright);padding:7px 10px;font:inherit;font-size:11px;cursor:pointer;border-radius:4px}.station-open:hover{background:var(--surface-hover)}.station-open:focus-visible{outline:2px solid var(--agent-bright);outline-offset:3px}
 .studio{--scene-bg:#202b26;--scene-wall:#29362e;--scene-line:#435047;--scene-ink:#c0c9ba;--floor-shadow:#17231e;--agent-bright:#b0cca0;overflow:hidden;border:1px solid var(--line);border-radius:16px;background:var(--scene-bg);margin:24px 0;color:#eeeade}
 .studio-top,.studio-bottom{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:17px 24px;font-size:11px}
 .studio-top{border-bottom:1px solid var(--scene-line)}.studio-sign{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;letter-spacing:2px;display:flex;align-items:center;gap:12px}.pixel-mark{font-size:21px;color:#d5c17a}.studio-edition{font-family:inherit;letter-spacing:1px;color:var(--scene-ink)}
@@ -142,5 +165,42 @@ const pixels = sprite.flatMap((row, y) => [...row].flatMap((color, x) => color =
 :global([data-theme='light'] .studio .station){--agent-bright:#64804f}:global([data-theme='light'] .studio .station.amber){--agent-bright:#8a682e}:global([data-theme='light'] .studio .station.blue){--agent-bright:#45788b}:global([data-theme='light'] .studio .screen-content){fill:#bdd5af}:global([data-theme='light'] .studio .station-status.attention){color:#925a23}:global([data-theme='light'] .studio .pixel-mark){color:#8a7033}:global([data-theme='light'] .studio .room-decor){color:#77826a}
 @media(max-width:900px){.studio-edition{display:none}.stations{gap:16px}.studio-room{padding:0 16px}.studio-top,.studio-bottom{padding:16px}.station-status{width:100%}.studio-bottom>span:last-child{display:none}}
 @media(max-width:560px){.stations{grid-template-columns:1fr;gap:0}.room-decor{height:54px}.station{display:grid;grid-template-columns:minmax(0,1fr) 100px;align-items:center}.station-label{grid-column:1/-1;flex-wrap:nowrap;padding-top:14px}.station-status{width:auto}.station-caption{text-align:left;padding:0}.station-caption h3{font-size:15px}.station-caption p{font-size:11px;line-height:1.8;max-width:80px}.workstation{max-width:240px}.studio-bottom{font-size:10px}.studio-bottom b{margin:0 6px}.studio-sign{font-size:10px;letter-spacing:1px}.studio-live{font-size:10px}.studio-room{background:var(--scene-wall)}.wall-window{grid-template-columns:repeat(4,16px)}.wall-window i{height:16px}.room-decor>span:first-child{font-size:8px;letter-spacing:1px}}
-@media(prefers-reduced-motion:reduce){.working .typing-hands,.working .screen-cursor,.working .pixel-person{animation:none}}
+.station-open { display:inline-flex; align-items:center; gap:10px; padding:9px 13px; border-radius:7px; transition:background .2s,transform .2s,border-color .2s }
+.station-open:hover { transform:translateY(-2px); border-color:var(--agent-bright) }
+.terminal-glyph { font:12px ui-monospace,monospace; opacity:.7 }
+.station-chevron { transition:transform .3s; font-size:16px; line-height:10px }
+.selected .station-open { background:var(--scene-bg); border-color:var(--agent-bright) }.selected .station-chevron { transform:rotate(180deg) }
+.station { position:relative; border-radius:12px 12px 0 0; transition:background .3s }
+.workstation { transition:max-width .38s cubic-bezier(.2,.8,.2,1) }
+.room-decor { overflow:hidden; transition:height .38s,opacity .25s }
+.station-caption { transition:padding .38s }.station-caption p { transition:opacity .2s }
+.studio--expanded .room-decor { height:0; opacity:0 }
+.studio--expanded .stations { padding-top:16px }
+.studio--expanded .station-label { border-top-color:transparent; padding:8px 12px 0 }
+.studio--expanded .workstation { max-width:170px }
+.studio--expanded .station-caption { padding-bottom:16px }
+.studio--expanded .station-caption h3 { font-size:13px; margin-bottom:5px }
+.studio--expanded .station-caption p { font-size:10px }
+.studio--expanded .station.selected { background:var(--scene-bg); box-shadow:inset 0 2px var(--agent-bright) }
+.studio--expanded .station.selected::after { content:''; position:absolute; width:8px; height:8px; background:var(--agent-bright); bottom:-5px; left:calc(50% - 4px); transform:rotate(45deg); z-index:2 }
+.studio-terminal { display:grid; grid-template-rows:1fr; border-top:1px solid var(--scene-line); background:var(--bg-input) }
+.terminal-inner { min-height:0; overflow:hidden }
+.terminal-unfold-enter-active,.terminal-unfold-leave-active { transition:grid-template-rows .38s cubic-bezier(.2,.8,.2,1),opacity .28s }
+.terminal-unfold-enter-from,.terminal-unfold-leave-to { grid-template-rows:0fr; opacity:0 }
+.studio--expanded .studio-bottom { padding-top:12px; padding-bottom:12px; font-size:10px }
+@media(max-width:560px) {
+  .station-open { gap:6px; padding:8px; font-size:10px }.terminal-glyph { display:none }
+  .studio--expanded .stations { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; padding-top:12px }
+  .studio--expanded .station { display:flex; flex-direction:column; align-items:stretch }
+  .studio--expanded .station-label { padding:9px 6px 0; font-size:9px; flex-direction:column; gap:5px; border:0 }
+  .studio--expanded .station-status { font-size:9px; line-height:1.5; min-height:27px; align-items:start }
+  .studio--expanded .station-status i { flex-shrink:0; margin-top:4px }
+  .studio--expanded .workstation { width:100%; max-width:120px }
+  .studio--expanded .station-caption { text-align:center; padding:4px 2px 12px }
+  .studio--expanded .station-caption h3 { font-size:12px; letter-spacing:1px }
+  .studio--expanded .station-caption p { display:none }
+  .studio--expanded .station-open { font-size:0; padding:5px 10px; margin-top:5px; gap:0 }
+  .studio--expanded .station-open .station-chevron { font-size:16px }
+}
+@media(prefers-reduced-motion:reduce){.working .typing-hands,.working .screen-cursor,.working .pixel-person{animation:none}.station,.station-open,.station-chevron,.workstation,.room-decor,.station-caption,.station-caption p,.terminal-unfold-enter-active,.terminal-unfold-leave-active{transition:none}}
 </style>

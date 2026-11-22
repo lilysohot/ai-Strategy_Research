@@ -196,7 +196,10 @@ def _expand_evidence_references(conclusions: Any) -> Any:
                 raise ValueError(
                     f"conclusions[{row_index}].evidence[{evidence_index}].evidence_ref "
                     f"(id={row.get('id', '')!r}, ref={item['evidence_ref']!r}): {exc}. "
-                    "复制工具返回的完整引用；不要缩写或猜测。整份提交未写入，请修正此字段后重试。"
+                    "复制 corpus_fetch 返回的完整 ce:/cpage:/cmeta: 引用；sref:、job ID 和网页哈希"
+                    "都不是交付证据。若该结论只用网页来源，请从 corpus_conclusions 移除它并在正文"
+                    "按 URL 引用；若最终答案完全不用资料库，直接传 corpus_conclusions: []。"
+                    "整份提交未写入，请修正此字段后重试。"
                 ) from exc
             evidence.append({**resolved, **({"purpose": item["purpose"]} if "purpose" in item else {})})
         rows.append({**row, "evidence": evidence})

@@ -198,6 +198,21 @@ async def register(
         ):
             raise CollaborationError("invalid_reply")
         request_id = parent.request_id
+        prior = await session.scalar(
+            select(sl.SuperLinkMessage).where(
+                sl.SuperLinkMessage.source_run_id == run.id,
+                sl.SuperLinkMessage.in_reply_to == in_reply_to,
+            )
+        )
+        if prior is not None:
+            if (
+                prior.recipient_id == recipient_id
+                and prior.content_sha256 == digest
+                and prior.revises_message_id is None
+            ):
+                await _stage_registered(session, prior, sender=sender, run=run)
+                return prior
+            raise CollaborationError("delivery_already_registered")
     message = sl.SuperLinkMessage(
         id=message_id,
         space_id=space.id,
@@ -214,6 +229,16 @@ async def register(
     )
     session.add(message)
     await session.flush()
+    if isinstance(content, EvidenceDelivery):
+        from server.super_link.runtime import snapshot_evidence
+
+        try:
+            await snapshot_evidence(session, message, content)
+        except CollaborationError as exc:
+            # The artifact may be archived between registration and exit; the
+            # publication step retries when no evidence rows exist yet.
+            if str(exc) != "evidence_not_archived":
+                raise
     await _stage_registered(session, message, sender=sender, run=run)
     return message
 
@@ -305,7 +330,13 @@ async def publish(
             raise CollaborationError("worker_not_cleanly_exited")
         from server.super_link.runtime import snapshot_evidence
 
-        await snapshot_evidence(session, message, content)
+        snapshotted = await session.scalar(
+            select(sl.SuperLinkEvidence.message_id)
+            .where(sl.SuperLinkEvidence.message_id == message.id)
+            .limit(1)
+        )
+        if snapshotted is None:
+            await snapshot_evidence(session, message, content)
     message.state = "published"
     message.published_at = datetime.now(UTC)
     message.continuity_sha256 = source.native_sha256

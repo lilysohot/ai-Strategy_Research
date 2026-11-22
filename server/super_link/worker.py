@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 from openai import AsyncOpenAI
 from redis.asyncio import Redis
@@ -22,6 +23,7 @@ from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError
 from server.super_link.coordination import (
     Inspection,
+    InspectorEmptyContent,
     accept_delivery,
     accept_feedback,
     inspect_delivery,
@@ -55,12 +57,22 @@ async def model_inspection(owner_id: uuid.UUID, envelope: dict) -> Inspection:
     if not all(env.get(key) for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL")):
         raise ValueError("inspector_not_configured")
     assert_local_endpoint(env["OPENAI_BASE_URL"], model=env["OPENAI_MODEL"])
+    # Ark's DeepSeek V4 exposes a native thinking switch. Inspection is a bounded
+    # classification, so reasoning tokens must not consume the whole completion
+    # budget and leave an empty verdict (the failure seen in real-chain acceptance).
+    host = (urlparse(env["OPENAI_BASE_URL"]).hostname or "").lower()
+    extra_body = None
+    if (host == "volces.com" or host.endswith(".volces.com")) and env[
+        "OPENAI_MODEL"
+    ].lower().startswith("deepseek-v4"):
+        extra_body = {"thinking": {"type": "disabled"}}
     async with AsyncOpenAI(
-        api_key=env["OPENAI_API_KEY"], base_url=env["OPENAI_BASE_URL"], timeout=45, max_retries=0
+        api_key=env["OPENAI_API_KEY"], base_url=env["OPENAI_BASE_URL"], timeout=75, max_retries=0
     ) as client:
         response = await client.chat.completions.create(
             model=env["OPENAI_MODEL"],
-            max_completion_tokens=2000,
+            max_completion_tokens=6000,
+            extra_body=extra_body,
             messages=[
                 {
                     "role": "system",
@@ -76,7 +88,17 @@ async def model_inspection(owner_id: uuid.UUID, envelope: dict) -> Inspection:
                 {"role": "user", "content": json.dumps(envelope, ensure_ascii=False)},
             ],
         )
-    return Inspection.model_validate_json(response.choices[0].message.content or "")
+    message = response.choices[0].message
+    content = (message.content or "").strip()
+    if not content:
+        usage = response.usage
+        details = getattr(usage, "completion_tokens_details", None)
+        raise InspectorEmptyContent(
+            finish_reason=response.choices[0].finish_reason,
+            completion_tokens=getattr(usage, "completion_tokens", None),
+            reasoning_tokens=getattr(details, "reasoning_tokens", None),
+        )
+    return Inspection.model_validate_json(content)
 
 
 _CONVERGE_PAGE_SIZE = 50

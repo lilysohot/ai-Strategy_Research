@@ -241,6 +241,7 @@ async def snapshot_evidence(
         artifact = await session.get(store.Artifact, (message.source_run_id, ref.rel_path))
         if artifact is None or artifact.sha256 != ref.sha256:
             raise CollaborationError("evidence_not_archived")
+    for ref in content.artifacts:
         text = await asyncio.to_thread(
             _read_evidence, message.source_run_id, ref.rel_path, ref.sha256
         )
