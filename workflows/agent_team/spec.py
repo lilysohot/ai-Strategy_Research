@@ -61,6 +61,7 @@ SWARM_SPEC = PipelineSpec(
                 "team_completeness",
                 "team_wind_down",
                 "summary_usage",
+                "handoff",
                 "evidence_boundary",
                 "answer_sentinel",
                 "final_answer_rescued",

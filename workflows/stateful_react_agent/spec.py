@@ -68,6 +68,7 @@ REACT_SPEC = PipelineSpec(
                 "replay_decision",
                 # The write-time summary call's own tokens (issue 01 §12.11 待办 2).
                 "summary_usage",
+                "handoff",
             ],
         ),
     ],

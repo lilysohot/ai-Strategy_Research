@@ -51,6 +51,7 @@ AGENT_TEAM_REPORT_SPEC = PipelineSpec(
                 "final_answer_source", "stopped_by",
                 "team_completeness", "team_wind_down",
                 "report_contract", "report_handoff_context",
+                "handoff",
             ],
         ),
         NodeDefinition(

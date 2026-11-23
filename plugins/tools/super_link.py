@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from typing import Any
 
 from frontier_agent.core.execution_context import get_current_execution_scope
@@ -75,6 +76,77 @@ async def read_super_link_inbox(message_id: str = "", after: str = "", limit: in
     )
 
 
+@tool
+async def resolve_super_link_handoff(
+    kind: str,
+    decision_key: str,
+    expected_version: int,
+    reason: str,
+    completed: str = "",
+    unresolved: str = "",
+    evidence_refs: list[str] | None = None,
+) -> str:
+    """明确结束本轮交接或记录异议；不批准交付、不启动对方、不代表人工授权。
+
+    Args:
+        kind: ended 或 objection_recorded。
+        decision_key: 本次决定的 UUID；同内容重试沿用原值。
+        expected_version: 宿主返回的当前交接结果版本。
+        reason: 结束或异议的具体依据，不能为空。
+        completed: 本轮已经完成的工作。
+        unresolved: 未解决事项和局限。
+        evidence_refs: 本方合法证据引用，不是对方私有历史。
+    """
+    scope = get_current_execution_scope()
+    if scope is None or scope.metadata.get("execution_handoff") is None:
+        return json.dumps({"ok": False, "error": "handoff_contract_required"})
+    if kind not in {"ended", "objection_recorded"} or not reason.strip():
+        return json.dumps({"ok": False, "error": "invalid_handoff_decision"})
+    return await _call_channel(
+        "resolve_handoff",
+        {
+            "kind": kind,
+            "decision_key": decision_key,
+            "expected_version": expected_version,
+            "reason": reason,
+            "completed": completed,
+            "unresolved": unresolved,
+            "evidence_refs": evidence_refs or [],
+        },
+    )
+
+
+async def exchange_channel(
+    connection: dict[str, Any],
+    operation: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 20,
+) -> str:
+    """Authenticated transport, also usable by the Worker before it enters a scope."""
+    async with asyncio.timeout(timeout):
+        reader, writer = await asyncio.open_unix_connection(
+            "\0" + connection["address"], limit=2_097_152
+        )
+        try:
+            writer.write(
+                json.dumps(
+                    {
+                        "token": connection["token"],
+                        "operation": operation,
+                        "payload": payload,
+                    },
+                    ensure_ascii=False,
+                ).encode()
+                + b"\n"
+            )
+            await writer.drain()
+            return (await reader.readline()).decode()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 async def _call_channel(operation: str, payload: dict[str, Any]) -> str:
     config = os.environ.get("FRONTIER_SUPER_LINK_CHANNEL")
     scope = get_current_execution_scope()
@@ -84,31 +156,20 @@ async def _call_channel(operation: str, payload: dict[str, Any]) -> str:
         return json.dumps({"ok": False, "error": "delivery_channel_unavailable"})
     try:
         connection = json.loads(config)
-        async with asyncio.timeout(25):
-            reader, writer = await asyncio.open_unix_connection(
-                "\0" + connection["address"], limit=2_097_152
-            )
-            try:
-                writer.write(
-                    json.dumps(
-                        {
-                            "token": connection["token"],
-                            "operation": operation,
-                            "payload": payload,
-                        },
-                        ensure_ascii=False,
-                    ).encode()
-                    + b"\n"
-                )
-                await writer.drain()
-                return (await reader.readline()).decode()
-            finally:
-                writer.close()
-                await writer.wait_closed()
+        timeout = 25.0
+        deadline = scope.metadata.get("handoff_deadline_monotonic")
+        if isinstance(deadline, (int, float)):
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                return json.dumps({"ok": False, "error": "handoff_budget_exhausted"})
+        return await exchange_channel(connection, operation, payload, timeout=timeout)
     except Exception:
         error = (
             "delivery_unconfirmed_retry_same_key"
-            if operation == "register"
+            if operation in {"register", "resolve_handoff"}
             else "inbox_unavailable"
         )
         return json.dumps({"ok": False, "error": error})
+
+
+resolve_super_link_handoff.metadata["execution_barrier"] = True

@@ -74,6 +74,16 @@ class BareTextFinalizeObserver(BaseObserver):
             # Nothing said and no tool — let the loop's no-tool recovery nudge.
             return None
 
+        from workflows._shared.handoff import current_handoff
+        from workflows.agent_team.handoff import settle_bare_text_handoff
+
+        handoff = current_handoff()
+        if handoff is not None and not handoff.resolved:
+            if handoff.can_retry(ctx):
+                handoff.requested = True
+                return Intervention(continue_to_next_turn=True)
+            handoff.exhausted = True
+
         # A truncated body is an UNFINISHED CANDIDATE, never a publication.
         # This must precede the gate and the last-turn bypass: even with every
         # task resolved, finishing here would end the run on a cut-off answer.
@@ -113,6 +123,7 @@ class BareTextFinalizeObserver(BaseObserver):
             return Intervention(continue_to_next_turn=True, inject_messages=[err])
 
         if scope is not None:
+            await settle_bare_text_handoff()
             _write_accepted_record(scope, text)
         if isinstance(ctx.metadata, dict):
             ctx.metadata["final_answer"] = text

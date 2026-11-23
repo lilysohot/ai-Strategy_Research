@@ -1239,6 +1239,11 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     extra_observers = metadata.get("sdk_extra_observers") or []
     if extra_observers:
         observers.extend(list(extra_observers))
+    from workflows._shared.handoff import HANDOFF_KEY, HandoffObserver, bind_handoff
+
+    handoff = bind_handoff(metadata, ctx.task_id, "stateful_react")
+    if handoff is not None:
+        observers.insert(0, HandoffObserver(handoff, deadline=hard_deadline_monotonic))
     # Approval/pause denials must win before a context-cache success can short-circuit.
     observers.append(CorpusContextReuseObserver())
 
@@ -1354,7 +1359,10 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
             observers=observers,
         )
         if clarification is not None:
-            return {**clarification, "replay_decision": replay_decision}
+            return {
+                **clarification, "replay_decision": replay_decision,
+                **({"handoff": handoff.result()} if handoff is not None else {}),
+            }
 
         loop_fn = getattr(sys.modules.get("apodex.session"), "run_agent_loop", run_agent_loop)
         result = await loop_fn(
@@ -1388,6 +1396,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
             observers=observers,
             pause_check=pause_check_from_state(state),
             scope_metadata={
+                **({HANDOFF_KEY: handoff} if handoff is not None else {}),
                 "research_convergence": research_convergence,
                 "root_task_id": ctx.task_id,
                 "run_id": metadata.get("run_id"),
@@ -1494,6 +1503,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
         result.stopped_by = "strategy_validation_failed"
     return {
         "final_answer": final_text,
+        **({"handoff": handoff.result()} if handoff is not None else {}),
         "final_content": final_text,
         "replay_decision": replay_decision,
         # The write-time summary call's own tokens (issue 01 §12.11 待办 2): the

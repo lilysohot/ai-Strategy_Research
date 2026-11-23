@@ -758,6 +758,13 @@ async def run_once(args: argparse.Namespace) -> int:
         target_key = "main_agent_tools" if args.pipeline_id == "agent_team" else "agent_tools"
         overrides["agent"][target_key] = [*overrides["agent"][target_key], *extra]
 
+    from workflows._shared.handoff import HANDOFF_KEY
+    from workflows._shared.handoff_channel import load_handoff_channel
+
+    handoff = await load_handoff_channel(
+        os.environ.get("FRONTIER_SUPER_LINK_CHANNEL"), run_id=args.run_id,
+        role="team" if args.pipeline_id == "agent_team" else "single",
+    )
     if os.environ.get("FRONTIER_SUPER_LINK_CHANNEL"):
         target_key = "main_agent_tools" if args.pipeline_id == "agent_team" else "agent_tools"
         overrides["agent"][target_key] = list(
@@ -766,6 +773,7 @@ async def run_once(args: argparse.Namespace) -> int:
                     *overrides["agent"][target_key],
                     "register_super_link_delivery",
                     "read_super_link_inbox",
+                    *(["resolve_super_link_handoff"] if handoff and handoff.required else []),
                 ]
             )
         )
@@ -809,6 +817,8 @@ async def run_once(args: argparse.Namespace) -> int:
             enable_research_history=history_enabled,
         ),
     }
+    if handoff is not None:
+        metadata[HANDOFF_KEY] = handoff
     if os.environ.get("FRONTIER_WATCH_CHANNEL"):
         from server.watch_observer import WatchPauseObserver
 
@@ -1044,6 +1054,7 @@ async def run_once(args: argparse.Namespace) -> int:
         # key rather than folded into the run's counters: this call happens in an
         # observer the trajectory never sees, so it was previously unmetered.
         "summary_usage": summary_usage,
+        **({"handoff": handoff.result()} if handoff is not None else {}),
         "evidence_boundary": evidence_boundary,
     }
     # Attempt diagnostics are separate from accepted-turn billing counters.

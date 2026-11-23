@@ -44,6 +44,9 @@ class ToolMeta:
 # ── Default metadata for built-in tools ──────────────────────────────────
 
 TOOL_META: dict[str, ToolMeta] = {
+    "resolve_super_link_handoff": ToolMeta(
+        is_read_only=False, concurrency_safe=False, timeout=25, category="orchestration"
+    ),
     # Web tools — read-only, concurrent-safe, longer timeout for network.
     # max_result_chars=0 (no per-tool overflow): content density rewards
     # full bodies (academic papers bury results 30K+ chars in), and the

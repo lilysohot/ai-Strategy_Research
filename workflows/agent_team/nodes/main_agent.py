@@ -1623,6 +1623,14 @@ async def main_agent_node(
     observers.insert(0, TeamPhaseBudgetObserver(phase_budget, prompt_mode=prompt_mode))
     delivery_observer = TeamDeliveryObserver(phase_budget, coordination_tools=tuple(tool_names))
     observers.insert(0, delivery_observer)
+    from workflows._shared.handoff import HANDOFF_KEY, HandoffObserver, bind_handoff
+
+    handoff = bind_handoff(metadata, ctx.task_id, MAIN_ROLE_ID)
+    if handoff is not None:
+        observers.insert(0, HandoffObserver(
+            handoff, team=True, deadline=phase_budget.publication_deadline_s,
+            reserve_s=min(30.0, phase_budget.delivery_reserve_s),
+        ))
     # A serve/CLI driver injects its own protocol-stream and worker-trace
     # observers via state.metadata["sdk_extra_observers"] (see
     # ``workflows/_shared/sdk_shim``). The HTTP API path leaves this key
@@ -1696,7 +1704,7 @@ async def main_agent_node(
         observers=_with_conversation_snapshot([], system_prompt=intake_system_prompt),
     )
     if clarification is not None:
-        return clarification
+        return {**clarification, **({"handoff": handoff.result()} if handoff is not None else {})}
 
     # WORKER_TRACE_DIR plumbing: SDK driver puts trace_dir + workflow_id
     # into state.metadata so sub-agents write per-session JSON files.
@@ -1900,6 +1908,9 @@ async def main_agent_node(
         # mounted /workspace (plugins.tools._path_auth). Empty in bwrap mode.
         "workspace_root": shared_workspace_dir,
     }
+
+    if handoff is not None:
+        _scope_meta[HANDOFF_KEY] = handoff
 
     async def _run_main_loop(
         *,
@@ -2313,6 +2324,7 @@ async def main_agent_node(
 
     return {
         "final_answer": final_text,
+        **({"handoff": handoff.result()} if handoff is not None else {}),
         # Mirror to ``final_content`` so the scheduler's terminal-output
         # check (frontier_agent/scheduling/scheduler.py:_has_terminal_output)
         # passes when the workflow runs without a separate ``report`` node.

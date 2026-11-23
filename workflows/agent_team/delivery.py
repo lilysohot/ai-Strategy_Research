@@ -14,6 +14,7 @@ from frontier_agent.components.agent_bus import AgentBus
 from frontier_agent.components.task_board_types import FINAL_RESOLUTIONS, task_is_required
 from frontier_agent.core.execution_context import get_current_execution_scope
 from frontier_agent.core.loop_types import (
+    AgentLoopResult,
     BaseObserver,
     Intervention,
     ToolCallIntervention,
@@ -48,7 +49,9 @@ from plugins.tools.task_board import (
     task_claims_completion,
     update_task,
 )
+from workflows._shared.handoff import current_handoff
 from workflows.agent_team.final_report import is_user_report
+from workflows.agent_team.handoff import ensure_handoff_task, handoff_dispositions
 from workflows.agent_team.lifecycle import TeamWindDown, snapshot_job_outcomes, wind_down_team
 from workflows.agent_team.phase_budget import TeamPhaseBudget
 
@@ -273,6 +276,9 @@ async def deliver_answer(
     scope = get_current_execution_scope()
     if scope is None or SWARM_SCOPE_KEY not in scope.metadata or in_planning(scope.task_id):
         raise ValueError("Final delivery requires an executing team coordinator")
+    handoff = current_handoff()
+    if handoff is not None and not handoff.resolved and not handoff.exhausted:
+        raise ValueError("handoff_pending: formal delivery requires a host-confirmed outcome")
     candidate = scope.metadata.get(_CANDIDATE_KEY)
     candidate = candidate if isinstance(candidate, dict) else None
     published_record = scope.metadata.get(_DELIVERY_RECORD_KEY)
@@ -493,6 +499,7 @@ async def deliver_answer(
                             else ""
                         )
                     )
+        items = handoff_dispositions(items)
         # update_task performs no asynchronous I/O. Its existing verification checks
         # remain authoritative, and rejected partial mutations/receipts roll back.
         with board_transaction(scope.task_id):
@@ -766,6 +773,7 @@ class TeamDeliveryObserver(BaseObserver):
             )
         if in_planning(ctx.task_id):
             return None
+        await ensure_handoff_task()
         scope = get_current_execution_scope()
         if scope is None:
             return None
@@ -808,16 +816,41 @@ class TeamDeliveryObserver(BaseObserver):
             if repair is not None:
                 return repair
         ready = collected and not files_pending
-        if (
-            ready
-            and not time_to_deliver
-            and not turns_to_deliver
+        handoff = current_handoff()
+        assessment_pending = (
+            ready and not time_to_deliver and not turns_to_deliver
             and any(
                 task.get("kind") != "delivery"
                 and not task.get("verification_required")
                 and task["resolution"] not in {"resolved", "blocked", "cancelled"}
                 for task in tasks
             )
+        )
+        handoff_ready = ready or bool(
+            handoff and handoff.requested and not files_pending
+            and not any(
+                task.get("kind") != "delivery"
+                and task["resolution"] not in {"resolved", "blocked", "cancelled"}
+                for task in tasks
+            )
+            and not (bus and any(
+                s.current_job_id or s.pending_tasks or s.pending_results
+                for s in bus.list_sessions_for_task(bus_id)
+            ))
+            and not (bus and any(
+                job.status in {"queued", "running"} for job in bus.list_task_jobs(bus_id)
+            ))
+        )
+        if handoff is not None and (handoff_ready or time_to_deliver or turns_to_deliver):
+            # Preserve necessary publisher/verification work while budget permits it.
+            if handoff_ready and not (assessment_pending and not handoff.requested):
+                offered = handoff.offer(ctx)
+                if offered is not None:
+                    return offered
+            elif time_to_deliver or turns_to_deliver:
+                handoff.exhausted = True
+        if (
+            assessment_pending and not (handoff and handoff.requested)
         ):
             # Offer atomic delivery without treating completed execution as success
             # or closing research before the coordinator can assess the report.
@@ -1014,3 +1047,13 @@ class TeamDeliveryObserver(BaseObserver):
         if ctx.metadata.get("team_delivery_accepted"):
             return Intervention(stop_reason="final_answer")
         return None
+
+    async def on_loop_end(self, result: AgentLoopResult) -> None:
+        from workflows.agent_team.handoff import settle_bare_text_handoff
+
+        handoff = current_handoff()
+        if handoff is not None and handoff.required:
+            handoff.exhausted = True
+            if not (handoff.resolved and handoff.status.outcome == "registered"):
+                await settle_bare_text_handoff()
+            result.metadata["handoff"] = handoff.result()

@@ -33,8 +33,12 @@ EXPECTED_TOOLS = {
     "market_resolve",
     "position_sizing",
     "publish_handoff",
+    "read_bound_evidence",
     "read_file",
+    "read_super_link_inbox",
     "recover_result",
+    "register_super_link_delivery",
+    "resolve_super_link_handoff",
     "request_investment_input",
     "research_history",
     "run_python_code",
@@ -64,6 +68,17 @@ def test_registry_round_trip() -> None:
     assert registry.names() == sorted(EXPECTED_TOOLS)
     assert len(registry) == len(EXPECTED_TOOLS)
     assert registry.get("web_search") is get_builtin_tools()["web_search"]
+
+
+def test_handoff_resolution_keeps_write_and_approval_boundaries() -> None:
+    from plugins.tools.meta import get_tool_meta
+    from server.approval import assess_web_tool_risk
+
+    name = "resolve_super_link_handoff"
+    assert get_builtin_tools()[name].metadata["execution_barrier"] is True
+    assert get_tool_meta(name).is_read_only is False
+    assert get_tool_meta(name).concurrency_safe is False
+    assert assess_web_tool_risk(name, {}, "/tmp").level == "confirm"
 
 
 def test_semantic_query_is_resolvable_and_read_only_without_profile_enablement() -> None:
