@@ -57,7 +57,7 @@ const saved = ref<Saved | null>(null)
 let alive = true
 let refreshSeq = 0
 let timer: ReturnType<typeof setTimeout> | undefined
-const labels: Record<string, string> = { pause: '暂停协作', stop: '停止协作', resume: '恢复协作', continue: '补充任务', inspection_retry: '重试技术核查', admission_retry: '重试执行受理', feedback_retry: '重试补正派发', finalization_retry: '重试运行收尾', abandon_finalization: '放弃收尾', extend_budget: '增加自动跟进额度' }
+const labels: Record<string, string> = { pause: '暂停协作', stop: '停止协作', resume: '恢复协作', continue: '补充任务', inspection_retry: '重试技术核查', admission_retry: '重试执行受理', feedback_retry: '重试补正派发', finalization_retry: '重试运行收尾', abandon_finalization: '放弃收尾', extend_budget: '增加自动跟进额度', handoff_retry: '恢复未完成的交接' }
 const descriptions: Record<string, string> = {
   pause: '暂停新检查和后续派发；已交给运行器的任务继续收尾，排队任务保留。审批中的运行仍需处理。',
   stop: '停止后续派发，取消排队任务，并请求当前运行退出。停止前未执行的交付不再自动执行；研究成果与记录保留。',
@@ -69,9 +69,10 @@ const descriptions: Record<string, string> = {
   finalization_retry: '只重试保存和交付收尾，不重新运行模型。需要已有真实退出记录。',
   abandon_finalization: '在确认工作进程退出后，将该次收尾标为失败以释放阻塞。未发布成果不会被伪装为成功。',
   extend_budget: '只增加自动跟进额度，仍需通过核查；单次最多增加 100 轮，总额度不超过 1000。',
+  handoff_retry: '为该义务新建一只有界恢复运行，复用本方既有成果并登记新交付；不重跑旧消息、不复核旧证据为最新，已有恢复运行或额度不足时不会创建。',
 }
-const recoveryActions = ['inspection_retry', 'admission_retry', 'feedback_retry', 'finalization_retry', 'abandon_finalization', 'extend_budget'] as const
-const runTarget = computed(() => ['finalization_retry', 'abandon_finalization'].includes(action.value))
+const recoveryActions = ['inspection_retry', 'admission_retry', 'feedback_retry', 'finalization_retry', 'abandon_finalization', 'extend_budget', 'handoff_retry'] as const
+const runTarget = computed(() => ['finalization_retry', 'abandon_finalization', 'handoff_retry'].includes(action.value))
 const needsTarget = computed(() => recoveryActions.includes(action.value as RecoveryCommand['action']) && action.value !== 'extend_budget')
 const stateLabel = computed(() => ({ active: '协作中', paused: '已暂停', stopping: '正在停止', stopped: '已停止' })[props.space.control_state] ?? '协作中')
 const peerLabel = (sessionId: string) => props.space.participants?.find(p => p.session_id === sessionId)?.role === 'team' ? 'Team' : 'Single'
@@ -115,8 +116,11 @@ async function send() {
     if (!reason.value.trim() || (needsTarget.value && !target.value)) return
     if (action.value === 'continue' && (!participant.value || !message.value.trim())) return
     const base = { action: action.value, idempotency_key: crypto.randomUUID(), reason: reason.value.trim() }
+    const handoffVersion = action.value === 'handoff_retry'
+      ? props.runs.find(r => r.run_id === target.value)?.handoff?.outcome_version ?? undefined
+      : undefined
     saved.value = recoveryActions.includes(action.value as RecoveryCommand['action'])
-      ? { kind: 'recovery', body: { ...base, action: action.value as RecoveryCommand['action'], ...(needsTarget.value ? { target_id: target.value } : { additional_runs: additional.value }) } }
+      ? { kind: 'recovery', body: { ...base, action: action.value as RecoveryCommand['action'], ...(needsTarget.value ? { target_id: target.value } : { additional_runs: additional.value }), ...(handoffVersion ? { expected_handoff_version: handoffVersion } : {}) } }
       : { kind: 'control', body: { ...base, action: action.value as ControlCommand['action'], expected_version: formVersion.value, ...(action.value === 'continue' ? { participant_id: participant.value, message: message.value.trim() } : {}) } }
     try { sessionStorage.setItem(storageKey, JSON.stringify(saved.value)) } catch { /* Retry identity stays in memory. */ }
   }

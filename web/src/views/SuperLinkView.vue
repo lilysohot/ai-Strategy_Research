@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { runs as runsApi } from '../api'
 import { superLink, type Space, type Delivery } from '../api/superLink'
-import { linkLabel } from '../utils/superLink'
+import { handoffLabel, linkLabel } from '../utils/superLink'
 import { renderMarkdown } from '../utils/markdown'
 import RunDetailView from './RunDetailView.vue'
 import ArtifactPanel from '../components/ArtifactPanel.vue'
@@ -323,7 +323,8 @@ onUnmounted(() => { epoch++ })
           <p v-if="!peerRuns(peer.session_id).length" class="sl-muted">尚无运行，等待任务交付。</p>
           <button v-for="r in peerRuns(peer.session_id)" :key="r.run_id" class="sl-run" @click="inspectRun(r.run_id)">
             <span>{{ linkLabel(r.status) }}<small>{{ date(r.created_at) }}</small></span>
-            <span v-if="r.finalization?.error" class="sl-issue">{{ linkLabel(r.finalization.error) }}</span><span v-else-if="r.dispatch?.error" class="sl-issue">派发待处理</span><span v-else>查看成果 ↗</span>
+            <span v-if="r.handoff && ['missing', 'registration_failed'].includes(r.handoff.outcome)" class="sl-issue">{{ linkLabel(r.handoff.error_code ?? r.handoff.outcome) }}</span>
+            <span v-else-if="r.finalization?.error" class="sl-issue">{{ linkLabel(r.finalization.error) }}</span><span v-else-if="r.dispatch?.error" class="sl-issue">派发待处理</span><span v-else>查看成果 ↗</span>
           </button>
         </article>
       </section>
@@ -335,7 +336,8 @@ onUnmounted(() => { epoch++ })
           <span><strong>{{ role(d.sender_id) }} → {{ role(d.recipient_id) }}</strong><small>{{ date(d.published_at) }}{{ d.revises_message_id ? ' · 修订交付' : '' }}</small></span>
           <span class="sl-pill">{{ linkLabel(d.phase) }}</span>
           <span>{{ d.inspection ? `旁路：${linkLabel(d.inspection.verdict)}` : '等待检查' }}</span>
-          <span v-if="d.feedback?.run">补正：{{ linkLabel(d.feedback.run.status) }}</span>
+          <span v-if="d.correction?.handoff">交接：{{ handoffLabel(d.correction.handoff.outcome) }}</span>
+          <span v-else-if="d.feedback?.run">补正：{{ linkLabel(d.feedback.run.status) }}</span>
         </button>
         <el-button v-if="sync.deliveries.next_after" :loading="loadingMore" :disabled="loading" @click="more('deliveries')">更早的交付</el-button>
       </section>
@@ -358,6 +360,11 @@ onUnmounted(() => { epoch++ })
         <div class="sl-prose" v-html="renderMarkdown(selected.content?.body ?? '')" />
         <h3>旁路检查</h3><p class="sl-pre">{{ selected.inspection?.explanation ?? '尚未检查' }}</p>
         <p v-if="selected.feedback?.error" class="sl-issue">反馈跟进：{{ linkLabel(selected.feedback.error) }}</p>
+        <p v-if="selected.correction?.handoff" :class="{ 'sl-issue': ['missing', 'registration_failed'].includes(selected.correction.handoff.outcome) }">
+          补正交接：{{ handoffLabel(selected.correction.handoff.outcome) }}
+          <template v-if="selected.correction.handoff.error_code"> · {{ linkLabel(selected.correction.handoff.error_code) }}</template>
+          <template v-if="selected.correction.run"> · 修正运行 {{ selected.correction.run.run_id.slice(0, 8) }}</template>
+        </p>
         <p class="sl-muted">目标版本 {{ selected.goal_version }} · 内容摘要 {{ selected.content_sha256 }}</p>
         <ol><li v-for="attempt in selected.attempts" :key="attempt.number"><strong>第 {{ attempt.number }} 次 · {{ linkLabel(attempt.verdict) }}</strong><p class="sl-pre">{{ attempt.explanation }}</p><p>{{ attempt.failure_kind }} · {{ date(attempt.started_at) }}</p><details><summary>核查依据与模型快照</summary><pre class="sl-pre">{{ JSON.stringify({ model: attempt.model_snapshot, basis: attempt.input }, null, 2) }}</pre></details></li></ol>
         <template v-if="selected.revises_message_id"><h3>修订来源</h3><el-button @click="inspectDelivery(selected.revises_message_id!)">查看原交付</el-button></template>

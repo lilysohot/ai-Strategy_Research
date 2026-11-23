@@ -39,7 +39,7 @@ const stations = computed(() => [
     if (station.id === 'inspector') {
       const checks = props.deliveries ?? []
       const inspecting = checks.find(d => d.phase === 'inspecting')
-      const blocked = checks.find(d => ['inspection_retry', 'inspection_exhausted', 'inspection_configuration_required', 'correction_required'].includes(d.phase))
+      const blocked = checks.find(d => ['inspection_retry', 'inspection_exhausted', 'inspection_configuration_required', 'correction_required', 'correction_ended_without_delivery', 'correction_ended', 'correction_objection_recorded'].includes(d.phase))
       const waiting = checks.find(d => d.phase === 'awaiting_inspection')
       const checked = checks.find(d => d.inspection)
       working = !!inspecting
@@ -53,8 +53,14 @@ const stations = computed(() => [
       const queued = records.find(r => r.status === 'queued')
       const latest = running ?? queued ?? records[0]
       working = !!running
-      attention = !!latest && (latest.status === 'failed' || !!latest.finalization?.error || !!latest.dispatch?.error)
-      status = latest ? linkLabel(latest.finalization?.error ?? (latest.dispatch?.error ? 'admission_held' : latest.status)) : '等待任务'
+      // A technical ready/finished Run can still owe a formal handoff: show that
+      // gap as attention instead of implying the collaboration is complete.
+      const handoffGap = latest?.handoff && ['missing', 'registration_failed'].includes(latest.handoff.outcome)
+        ? latest.handoff : null
+      attention = !!latest && (latest.status === 'failed' || !!latest.finalization?.error || !!latest.dispatch?.error || !!handoffGap)
+      status = handoffGap
+        ? linkLabel(handoffGap.error_code ?? handoffGap.outcome)
+        : latest ? linkLabel(latest.finalization?.error ?? (latest.dispatch?.error ? 'admission_held' : latest.status)) : '等待任务'
     }
     if (props.space.control_state === 'stopped') { status = '已停止'; working = false }
     else if (props.space.control_state === 'stopping') { status = working ? '正在收尾' : '正在停止' }

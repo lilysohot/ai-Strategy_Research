@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import re
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -12,12 +16,12 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server import store
-from server.config import get_config
-from server.super_link import events
+from server import artifacts, store
+from server.config import get_config, run_dir_for
+from server.super_link import events, handoff
 from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError
-from server.super_link.coordination import automatic_budget
+from server.super_link.coordination import automatic_budget, enqueue_automatic
 from server.super_link.process_witness import group_is_gone
 
 
@@ -30,11 +34,13 @@ class RecoveryRequest(BaseModel):
         "finalization_retry",
         "abandon_finalization",
         "extend_budget",
+        "handoff_retry",
     ]
     idempotency_key: uuid.UUID
     target_id: uuid.UUID | None = None
     reason: str = Field(min_length=1, max_length=2000)
     additional_runs: int = Field(default=1, ge=1, le=100)
+    expected_handoff_version: int | None = Field(default=None, ge=1)
 
     @field_validator("reason")
     @classmethod
@@ -77,6 +83,227 @@ def _next_limit(count: int) -> int:
     if count >= 20:
         raise CollaborationError("recovery_limit_exhausted")
     return min(20, count + 3)
+
+
+_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_name(value: str) -> str:
+    return (_UNSAFE_NAME.sub("-", value).strip("-._")[:80] or "evidence").lower()
+
+
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _staged_relative(item: dict[str, str]) -> Path:
+    """Deterministic name so the prompt can name a path before the Run exists."""
+    return Path("recovery") / f"{item['sha256'][:16]}-{_safe_name(Path(item['rel_path']).name)}"
+
+
+def _stage_plan(manifest: list[dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        {
+            "path": f"/inputs/{_staged_relative(item).as_posix()}",
+            "sha256": item["sha256"],
+            "source_rel_path": item["rel_path"],
+        }
+        for item in manifest
+    ]
+
+
+def _stage_inputs(
+    origin_hex: str,
+    target_hex: str,
+    plan: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Copy verified origin outputs into the recovery Run's read-only /inputs.
+
+    The database digest is re-checked against the bytes on disk *and* against
+    what gets written, so a mutated or swapped file cannot enter the new Run.
+    """
+    target_root = run_dir_for(target_hex) / "inputs"
+    for item in plan:
+        source = artifacts.resolve_artifact_path(origin_hex, item["source_rel_path"])
+        if source is None or not source.is_file():
+            raise CollaborationError("recovery_evidence_missing")
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise CollaborationError("recovery_evidence_mutated")
+        destination = target_root / Path(item["path"]).relative_to("/inputs")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        if _sha256_path(destination) != item["sha256"]:
+            raise CollaborationError("recovery_evidence_mutated")
+    return plan
+
+
+async def _recovery_evidence(session: AsyncSession, run: store.Run) -> list[dict[str, str]]:
+    """Verify the origin's own continuity and outputs before reusing them.
+
+    A recovery Run may reference its own archived results only. Missing or
+    mutated evidence is an explicit failure, never an invitation to claim the
+    old material is still current, and never a grant to read the peer's tree.
+    """
+    source = await session.get(store.RunContextSource, run.id)
+    if (
+        source is None
+        or source.session_id != run.session_id
+        or source.pipeline_id != run.pipeline_id
+        or not source.native_payload
+        or hashlib.sha256(source.native_payload.encode()).hexdigest() != source.native_sha256
+    ):
+        raise CollaborationError("recovery_evidence_unavailable")
+    rows = list(
+        await session.scalars(
+            select(store.Artifact)
+            .where(store.Artifact.run_id == run.id)
+            .order_by(store.Artifact.rel_path)
+            .limit(20)
+        )
+    )
+    manifest: list[dict[str, str]] = []
+    for row in rows:
+        path = artifacts.resolve_artifact_path(run.id.hex, row.rel_path)
+        if path is None or not await asyncio.to_thread(path.is_file):
+            raise CollaborationError("recovery_evidence_missing")
+        actual = await asyncio.to_thread(_sha256_path, path)
+        if row.sha256 and actual != row.sha256:
+            raise CollaborationError("recovery_evidence_mutated")
+        manifest.append({"rel_path": row.rel_path, "sha256": actual})
+    return manifest
+
+
+async def _reject_stale_obligation(
+    session: AsyncSession, origin: sl.SuperLinkHandoff
+) -> None:
+    """A correction obligation dies once its review has moved on.
+
+    A newer attempt, a ``pass`` verdict or a review at another goal version means
+    the missing revision is no longer owed; reviving it would re-open a settled
+    requirement and could overwrite a newer assessment.
+    """
+    if origin.expected_relation != "revision" or origin.source_message_id is None:
+        return
+    review = await session.get(sl.SuperLinkReview, origin.source_message_id)
+    if (
+        review is None
+        or review.attempt_count != origin.review_number
+        or review.goal_version != origin.goal_version
+        or review.verdict not in {"block", "incomplete"}
+        or review.lease_until is not None
+    ):
+        raise CollaborationError("stale_handoff_obligation")
+
+
+async def _handoff_retry(
+    session: AsyncSession,
+    space: sl.SuperLinkSpace,
+    request: RecoveryRequest,
+    space_id: uuid.UUID,
+) -> dict:
+    """Create one bounded recovery Run from a missing/registration_failed obligation."""
+    run = await session.get(store.Run, request.target_id) if request.target_id else None
+    origin = await handoff.for_run(session, run.id) if run is not None else None
+    member = (
+        await session.get(sl.SuperLinkParticipant, origin.participant_id)
+        if origin is not None
+        else None
+    )
+    finalization = (
+        await session.get(sl.SuperLinkFinalization, run.id, with_for_update=True)
+        if run is not None
+        else None
+    )
+    if (
+        run is None
+        or origin is None
+        or member is None
+        or member.space_id != space_id
+        or run.session_id != member.session_id
+    ):
+        raise CollaborationError("not_found")
+    if origin.obligation != "resolve_handoff" or origin.outcome not in handoff.RECOVERABLE:
+        raise CollaborationError("handoff_not_recoverable")
+    if origin.recovery_index >= origin.recovery_limit:
+        raise CollaborationError("recovery_limit_exhausted")
+    if space.paused or space.control_state != "active":
+        raise CollaborationError("space_not_active")
+    if (
+        run.status in {"queued", "running"}
+        or finalization is None
+        or finalization.state not in {"ready", "failed"}
+        or (
+            finalization.worker_exited_at is None
+            and not await asyncio.to_thread(group_is_gone, finalization.process_identity)
+        )
+    ):
+        raise CollaborationError("run_not_recoverable")
+    if origin.goal_version != space.goal_version:
+        raise CollaborationError("stale_goal")
+    if (
+        request.expected_handoff_version is not None
+        and request.expected_handoff_version != origin.outcome_version
+    ):
+        raise CollaborationError("stale_handoff_version")
+    existing = await session.scalar(
+        select(sl.SuperLinkHandoff.run_id).where(
+            sl.SuperLinkHandoff.root_run_id == origin.root_run_id,
+            sl.SuperLinkHandoff.recovery_index > 0,
+        )
+    )
+    if existing is not None:
+        raise CollaborationError("handoff_recovery_exists")
+    await _reject_stale_obligation(session, origin)
+    evidence = await _recovery_evidence(session, run)
+    plan = _stage_plan(evidence)
+    used, limit = await automatic_budget(session, space)
+    if used >= limit:
+        raise CollaborationError("automatic_run_limit")
+    prompt = (
+        "Super-link 交接恢复任务。上一轮研究已结束，但该义务没有登记回执，也没有明确结束/异议。"
+        "请复用本方既有成果，按恢复契约登记一次新的正式交付（补正时 revises_message_id 指向"
+        "契约给出的原交付），不得重审旧消息冒充新交付，不得重复已产生副作用的业务操作，"
+        "也不得把旧证据声称仍然最新；时点差异须明确。若证据不足或不再适用，使用结构化"
+        "结束/异议，不要继续消耗预算。\n"
+        + json.dumps(
+            {
+                "origin_run_id": str(run.id),
+                "obligation_outcome": origin.outcome,
+                "outcome_version": origin.outcome_version,
+                "source_message_id": (
+                    str(origin.source_message_id) if origin.source_message_id else None
+                ),
+                "review_number": origin.review_number,
+                "expected_relation": origin.expected_relation,
+                "recoverable_evidence": plan,
+                "note": "证据为本方本轮归档快照，已按哈希复制到只读输入；引用前核对哈希与时点。",
+            },
+            ensure_ascii=False,
+        )
+    )
+    run_id = await enqueue_automatic(
+        session,
+        space,
+        member,
+        prompt,
+        seed=handoff.recovery_seed(origin),
+        root_run_id=origin.root_run_id,
+    )
+    # Files land before this transaction commits, so the worker cannot start
+    # with the manifest pointing at staged paths that do not exist yet.
+    await asyncio.to_thread(_stage_inputs, run.id.hex, run_id.hex, plan)
+    return {
+        "outcome": "recovery_scheduled",
+        "run_id": str(run_id),
+        "origin_run_id": str(run.id),
+        "recovery_index": 1,
+        "evidence_count": len(evidence),
+    }
 
 
 async def recover(user_id: uuid.UUID, space_id: uuid.UUID, request: RecoveryRequest) -> dict:
@@ -149,6 +376,8 @@ async def recover(user_id: uuid.UUID, space_id: uuid.UUID, request: RecoveryRequ
                 source_kind="space",
                 source_id=str(space_id),
             )
+        elif request.action == "handoff_retry":
+            result.update(await _handoff_retry(session, space, request, space_id))
         elif request.action in {"finalization_retry", "abandon_finalization"}:
             run = await session.get(store.Run, request.target_id) if request.target_id else None
             member = (
@@ -368,6 +597,8 @@ async def run_status(session: AsyncSession, run_id: uuid.UUID | None) -> dict | 
     dispatch = await session.scalar(
         select(store.RunDispatch).where(store.RunDispatch.run_id == run.id)
     )
+    contract = await session.get(sl.SuperLinkHandoff, run.id)
+    space = await session.get(sl.SuperLinkSpace, contract.space_id) if contract else None
     return {
         "run_id": str(run.id),
         "session_id": str(run.session_id),
@@ -395,6 +626,13 @@ async def run_status(session: AsyncSession, run_id: uuid.UUID | None) -> dict | 
         }
         if final
         else None,
+        # Technical state and business outcome are separate facts. A missing row
+        # is undetermined (legacy), never a successful handoff.
+        "handoff": (
+            handoff.projection(contract, space=space)
+            if contract is not None
+            else dict(handoff.LEGACY_PROJECTION)
+        ),
     }
 
 
@@ -454,6 +692,36 @@ async def delivery_status(
                 and recipient_run["finalization"]["state"] != "ready"
             ):
                 phase = "execution_finalizing"
+    correction: dict | None = None
+    if feedback is not None and feedback_run is not None:
+        correction = {
+            "review_number": feedback.review_number,
+            "run": feedback_run,
+            "handoff": feedback_run["handoff"],
+        }
+        outcome = (feedback_run["handoff"] or {}).get("outcome")
+        if feedback_run["status"] == "running":
+            phase = "correction_running"
+        elif feedback_run["status"] == "queued":
+            # Queued work keeps the existing "correction required" reading; only
+            # a finished Run can change what the delivery itself means.
+            phase = "correction_required"
+        elif outcome in {"missing", "registration_failed"}:
+            # Research ended, the revision was never registered: show that fact
+            # instead of an indefinite "correcting" state.
+            phase = "correction_ended_without_delivery"
+        elif outcome in {"ended", "objection_recorded"}:
+            phase = f"correction_{outcome}"
+        elif outcome == "registered" and phase == "correction_required":
+            phase = "revision_registered"
+    elif phase == "correction_required":
+        revision = await session.scalar(
+            select(sl.SuperLinkMessage.id)
+            .where(sl.SuperLinkMessage.revises_message_id == message.id)
+            .limit(1)
+        )
+        if revision is not None:
+            phase = "revision_registered"
     from server.super_link.controls import delivery_cancelled
 
     space = await session.get(sl.SuperLinkSpace, message.space_id)
@@ -515,6 +783,7 @@ async def delivery_status(
         }
         if feedback
         else None,
+        "correction": correction,
     }
     if detail:
         result["content"] = message.content_json

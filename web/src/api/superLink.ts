@@ -14,11 +14,31 @@ export interface Space {
   participants?: Participant[]
   automatic_budget?: { used: number; limit: number; remaining: number }
 }
+/** Business handoff outcome; separate from Run status and technical finalization. */
+export interface HandoffStatus {
+  contract_version: number | null
+  task_kind: string | null
+  obligation: string | null
+  outcome: 'not_required' | 'pending' | 'registered' | 'ended' | 'objection_recorded'
+    | 'missing' | 'registration_failed' | 'legacy_unknown'
+  outcome_version: number | null
+  expected_relation: string | null
+  message_id: string | null
+  source_message_id: string | null
+  review_number: number | null
+  root_run_id: string | null
+  parent_run_id: string | null
+  recovery_index: number | null
+  recovery_limit: number | null
+  error_code: string | null
+  recoverable: boolean
+}
 export interface LinkRun {
   run_id: string; session_id: string; status: string; pipeline_id: string; created_at: string
   finalization: { state: string; error: string | null; attempts: number; limit: number } | null
   model_snapshot?: Record<string, unknown> | null
   dispatch: { status: string; error: string | null } | null
+  handoff?: HandoffStatus | null
 }
 export interface Delivery {
   message_id: string; phase: string; sender_id: string; recipient_id: string
@@ -29,6 +49,7 @@ export interface Delivery {
   inspection: { verdict: string; explanation: string; attempts: number; limit: number; failure_kind: string | null; state?: 'pending' | 'running' | 'recovering' | 'completed'; retry_at?: string | null; lease_until?: string | null } | null
   source_run: LinkRun | null; recipient_run: LinkRun | null
   feedback: { run: LinkRun | null; error: string | null } | null
+  correction?: { review_number: number; run: LinkRun | null; handoff: HandoffStatus | null } | null
   revisions?: string[]
   attempts?: { number: number; verdict: string; explanation: string; started_at: string; finished_at: string | null; state?: 'running' | 'completed' | 'interrupted'; model_snapshot?: Record<string, unknown>; input?: Record<string, unknown>; failure_kind?: string | null }[]
 }
@@ -37,8 +58,9 @@ export interface ControlCommand {
   expected_version: number; reason: string; participant_id?: string; message?: string
 }
 export interface RecoveryCommand {
-  action: 'inspection_retry' | 'admission_retry' | 'feedback_retry' | 'finalization_retry' | 'abandon_finalization' | 'extend_budget'
+  action: 'inspection_retry' | 'admission_retry' | 'feedback_retry' | 'finalization_retry' | 'abandon_finalization' | 'extend_budget' | 'handoff_retry'
   idempotency_key: string; reason: string; target_id?: string; additional_runs?: number
+  expected_handoff_version?: number
 }
 export interface RecoveryRecord { id: string; actor_id: string; request: Record<string, unknown>; result: Record<string, unknown>; created_at: string }
 

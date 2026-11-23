@@ -28,6 +28,7 @@ from server.super_link.coordination import (
     accept_feedback,
     inspect_delivery,
 )
+from server.super_link.handoff import settle_pending as settle_pending_handoffs
 from server.super_link.process_witness import group_is_gone
 from server.super_link.runtime import finalize
 from server.super_link.transport import Delivery
@@ -564,6 +565,7 @@ async def coordination_loop(orch: Orchestrator) -> None:
             for operation in (
                 lambda: reconcile_stops(orch),
                 converge_orphan_finalizations,
+                settle_pending_handoffs,
                 lambda: recover_finalizations(orch),
                 delivery.relay,
                 delivery.consume,

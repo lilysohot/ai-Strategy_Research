@@ -902,6 +902,11 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     if direct:
         tools, tool_names = [], []
     else:
+        # Same programmatic recovery gate as the Agent Team coordinator.
+        from workflows._shared.handoff import metadata_is_recovery, recovery_allows
+
+        if metadata_is_recovery(metadata):
+            tools = [tool for tool in tools if recovery_allows(getattr(tool, "name", ""))]
         tool_names = [getattr(t, "name", "") for t in tools if getattr(t, "name", "")]
 
     if direct:

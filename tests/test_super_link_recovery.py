@@ -301,12 +301,12 @@ async def test_feedback_retry_after_transient_failure_keeps_one_success_event(ca
     original = coordination.enqueue_automatic
     calls = 0
 
-    async def flaky(session, space, peer, prompt):
+    async def flaky(session, space, peer, prompt, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise RuntimeError("transient coordinator failure")
-        return await original(session, space, peer, prompt)
+        return await original(session, space, peer, prompt, **kwargs)
 
     monkeypatch.setattr(coordination, "enqueue_automatic", flaky)
     await worker.dispatch_feedback()

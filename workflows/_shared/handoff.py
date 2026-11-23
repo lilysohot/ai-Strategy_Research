@@ -159,8 +159,12 @@ class HandoffController:
         self._saved_deadline: Any = None
         self._installed_deadline: float | None = None
 
-    def bind(self, task_id: str, run_id: str, role_id: str) -> None:
-        if UUID(run_id) != self.contract.run_id or role_id != self.role_id:
+    def bind(self, task_id: str, run_id: str | None, role_id: str) -> None:
+        try:
+            bound = self.contract.run_id if not run_id else UUID(run_id)
+        except ValueError:
+            raise ValueError("contract_binding_mismatch") from None
+        if bound != self.contract.run_id or role_id != self.role_id:
             raise ValueError("contract_binding_mismatch")
         if self.task_id is not None and self.task_id != task_id:
             raise ValueError("handoff_scope_reuse")
@@ -197,8 +201,10 @@ class HandoffController:
             if c.request_id is not None and receipt.request_id != c.request_id:
                 raise ValueError("handoff_request_mismatch")
             if c.expected_relation == "revision" and (
-                receipt.revises_message_id != c.source_message_id or receipt.in_reply_to is not None
+                receipt.revises_message_id != c.source_message_id
             ):
+                # A revision inherits the original's reply target; the revision
+                # link is the identity that satisfies this obligation.
                 raise ValueError("handoff_revision_mismatch")
             if c.expected_relation == "reply" and (
                 receipt.in_reply_to != c.source_message_id or receipt.revises_message_id is not None
@@ -340,8 +346,83 @@ def bind_handoff(
         return None
     if not isinstance(value, HandoffController):
         raise ValueError("invalid_handoff_capability")
-    value.bind(task_id, str(metadata.get("run_id") or ""), role_id)
+    # The channel already bound the Run; metadata only cross-checks it when present.
+    run_id = metadata.get("run_id")
+    value.bind(task_id, str(run_id) if run_id else None, role_id)
     return value
+
+
+#: A recovery Run reuses its own archived results; it must never repeat a
+#: business side effect. Enforced in code for the coordinator and for every
+#: sub-agent (their tool list is filtered from this same set), not by prompt.
+RECOVERY_ALLOWED_TOOLS = frozenset(
+    {
+        # formal handoff / delivery
+        "register_super_link_delivery",
+        "resolve_super_link_handoff",
+        "read_super_link_inbox",
+        # read-only research and market data
+        "web_search",
+        "web_fetch",
+        "web_search_aligned",
+        "web_fetch_aligned",
+        "market_quote",
+        "market_history",
+        "market_financials",
+        "market_resolve",
+        "research_history",
+        "corpus_search",
+        "corpus_fetch",
+        "corpus_inventory",
+        "corpus_semantic_query",
+        "corpus_submit_manifest",
+        "data_coverage",
+        "get_watch_targets",
+        "investment_context",
+        "position_sizing",
+        "strategy_lint",
+        "investment_position_sizing",
+        "investment_strategy_lint",
+        # local files and artifacts
+        "read_file",
+        "read_bound_evidence",
+        "glob_search",
+        "grep_search",
+        "view_image",
+        "download_file",
+        "create_file",
+        "write_file",
+        "file_editor_create",
+        "file_editor_str_replace",
+        "file_editor_view",
+        # team coordination
+        "create_subagent",
+        "assign_task",
+        "add_task",
+        "update_task",
+        "finish_planning",
+        "collect_reports",
+        "stop_subagent",
+        # terminal answer of this workflow
+        "deliver_answer",
+        "finalize_answer",
+        "submit_report",
+    }
+)
+
+
+def recovery_allows(name: str) -> bool:
+    """Fail closed: unknown tools are not available to a recovery Run."""
+    return name in RECOVERY_ALLOWED_TOOLS
+
+
+def is_recovery(controller: HandoffController | None) -> bool:
+    return controller is not None and controller.contract.task_kind == "recovery"
+
+
+def metadata_is_recovery(metadata: Mapping[str, Any]) -> bool:
+    """Used before a node binds the controller, when only metadata is available."""
+    return is_recovery(metadata.get(HANDOFF_KEY))
 
 
 class HandoffObserver(BaseObserver):
@@ -421,6 +502,15 @@ class HandoffObserver(BaseObserver):
         if c is None or c is not self.controller or not c.required:
             return None
         name = tool_call.get("name")
+        if is_recovery(c) and not recovery_allows(str(name)):
+            return ToolCallIntervention(
+                skip_with_result=(
+                    "A recovery Run may reuse this Run's archived results only; "
+                    "it must not repeat business side effects. Use read-only, "
+                    "artifact or handoff tools instead."
+                ),
+                skip_is_error=True,
+            )
         if (c.exhausted and name in HANDOFF_TOOLS) or (
             not self.team and c.requested and c.resolved
         ):
@@ -464,6 +554,7 @@ class HandoffObserver(BaseObserver):
 
 __all__ = [
     "HANDOFF_KEY",
+    "RECOVERY_ALLOWED_TOOLS",
     "HandoffContract",
     "HandoffController",
     "HandoffObserver",
@@ -471,4 +562,7 @@ __all__ = [
     "HandoffStatus",
     "bind_handoff",
     "current_handoff",
+    "is_recovery",
+    "metadata_is_recovery",
+    "recovery_allows",
 ]

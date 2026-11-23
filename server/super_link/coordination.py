@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server import dispatch_outbox, store
 from server.config import get_config, run_dir_for
 from server.run_modes import pipeline_for_mode
-from server.super_link import events
+from server.super_link import events, handoff
 from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError, content_digest, parse_content
 
@@ -382,7 +382,9 @@ async def accept_delivery(message_id: uuid.UUID) -> uuid.UUID | None:
             + "\n"
             + json.dumps(envelope, ensure_ascii=False)
         )
-        run_id = await enqueue_automatic(session, space, peer, prompt)
+        run_id = await enqueue_automatic(
+            session, space, peer, prompt, seed=handoff.execution_seed(message)
+        )
         session.add(sl.SuperLinkExecution(message_id=message.id, run_id=run_id))
         await events.stage_for_space(
             session,
@@ -420,14 +422,37 @@ async def automatic_budget(session: AsyncSession, space: sl.SuperLinkSpace) -> t
             )
             or 0
         )
+    # Recovery Runs carry no execution/feedback row, so they are counted here to
+    # avoid double counting while still consuming the automatic allowance.
+    used += int(
+        await session.scalar(
+            select(func.count())
+            .select_from(sl.SuperLinkHandoff)
+            .where(
+                sl.SuperLinkHandoff.space_id == space.id,
+                sl.SuperLinkHandoff.recovery_index > 0,
+            )
+        )
+        or 0
+    )
     limit = space.automatic_run_limit
     return used, limit if limit is not None else get_config().super_link_max_automatic_runs
 
 
 async def enqueue_automatic(
-    session: AsyncSession, space: sl.SuperLinkSpace, peer: sl.SuperLinkParticipant, prompt: str
+    session: AsyncSession,
+    space: sl.SuperLinkSpace,
+    peer: sl.SuperLinkParticipant,
+    prompt: str,
+    *,
+    seed: handoff.HandoffSeed,
+    root_run_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    """Caller holds Space lock; all automatic origins share budget and durable FIFO."""
+    """Caller holds Space lock; all automatic origins share budget and durable FIFO.
+
+    The obligation is written in this same transaction, so a queued Run can never
+    exist without the contract that decides whether it must deliver.
+    """
     used, limit = await automatic_budget(session, space)
     if used >= limit:
         raise CollaborationError("automatic_run_limit")
@@ -463,6 +488,15 @@ async def enqueue_automatic(
         )
     )
     await session.flush()
+    await handoff.create(
+        session,
+        run_id=run_id,
+        space_id=space.id,
+        participant_id=peer.id,
+        goal_version=space.goal_version,
+        seed=seed,
+        root_run_id=root_run_id,
+    )
     await events.stage_for_space(
         session,
         space.id,
@@ -550,7 +584,13 @@ async def accept_feedback(message_id: uuid.UUID) -> uuid.UUID | None:
                 ensure_ascii=False,
             )
         )
-        feedback.run_id = await enqueue_automatic(session, space, peer, prompt)
+        feedback.run_id = await enqueue_automatic(
+            session,
+            space,
+            peer,
+            prompt,
+            seed=handoff.feedback_seed(message, review.attempt_count),
+        )
         # Success is owned here; worker.dispatch_feedback only stages failed attempts.
         await events.stage_for_space(
             session,
@@ -642,6 +682,18 @@ async def enqueue_direct(
             raise CollaborationError("invalid_sender_binding")
         await session.get(store.Session, run.session_id, with_for_update=True)
         if await dispatch_outbox.get_for_run(session, run_id=run_id) is None:
+            space = await session.get(sl.SuperLinkSpace, member.space_id)
+            if space is not None:
+                # A human continuation carries no automatic obligation, but it is
+                # still recorded so projections never guess from prose.
+                await handoff.create(
+                    session,
+                    run_id=run.id,
+                    space_id=member.space_id,
+                    participant_id=member.id,
+                    goal_version=space.goal_version,
+                    seed=handoff.direct_seed(),
+                )
             await store.append_turn_in(
                 session, session_id=run.session_id, role="user", content=prompt, run_id=run.id
             )

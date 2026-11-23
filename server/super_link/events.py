@@ -44,6 +44,7 @@ EVENT_TYPES = frozenset(
         "sl.run.changed",
         "sl.dispatch.changed",
         "sl.finalization.changed",
+        "sl.handoff.changed",
         "sl.delivery.registered",
         "sl.delivery.published",
         "sl.delivery.received",

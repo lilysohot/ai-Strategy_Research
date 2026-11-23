@@ -1546,6 +1546,16 @@ async def main_agent_node(
         dynamic_names=dynamic_tool_names,
     )
     sub_agent_tools = _replace_profile_tool_impls(sub_agent_tools, agent_cfg)
+    # A recovery Run may reuse this Run's archived results but must not repeat a
+    # business side effect. The gate is code, not prompt text, and it covers
+    # sub-agents because they bind from ``sub_agent_tools`` below.
+    from workflows._shared.handoff import metadata_is_recovery, recovery_allows
+
+    if metadata_is_recovery(metadata):
+        tools = [tool for tool in tools if recovery_allows(tool.name)]
+        tool_names = [tool.name for tool in tools]
+        sub_agent_tools = [tool for tool in sub_agent_tools if recovery_allows(tool.name)]
+        sub_agent_tool_names = [tool.name for tool in sub_agent_tools]
     main_document_toolchain_note = render_document_node_toolchain_note(
         sandbox_mode=sandbox_mode,
         tool_names=sub_agent_tool_names,

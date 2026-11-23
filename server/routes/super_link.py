@@ -31,7 +31,15 @@ from server.routes.runs import (
     run_approve,
     run_steer,
 )
-from server.super_link import controls, events, management, observability, service, stream
+from server.super_link import (
+    controls,
+    events,
+    handoff,
+    management,
+    observability,
+    service,
+    stream,
+)
 from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError
 from server.super_link.coordination import automatic_budget
@@ -118,6 +126,18 @@ async def create_space(
                     )
                 )
                 await session.flush()
+                space = await session.get(sl.SuperLinkSpace, pair.space_id)
+                if space is not None:
+                    # The first Team Run owes the pair a formal handoff; the host
+                    # decides that here, never from the model's own claim.
+                    await handoff.create(
+                        session,
+                        run_id=rid,
+                        space_id=pair.space_id,
+                        participant_id=pair.team_id,
+                        goal_version=space.goal_version,
+                        seed=handoff.initial_seed(pair.single_id),
+                    )
                 await store.append_turn_in(
                     session,
                     session_id=pair.team_session_id,

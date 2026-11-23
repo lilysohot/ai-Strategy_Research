@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server import artifacts, store
 from server.run_modes import pipeline_for_mode
-from server.super_link import events, service
+from server.super_link import events, handoff, service
 from server.super_link import models as sl
 from server.super_link.contracts import (
     CollaborationError,
@@ -79,8 +79,13 @@ async def prepare(run_id: uuid.UUID, expected_head: uuid.UUID | None) -> dict[st
             )
         )
         await _stage_finalization(session, binding, finalization, phase="prepared")
+        contract = await handoff.for_run(session, run_id)
+        if contract is not None and contract.contract_version != handoff.CONTRACT_VERSION:
+            # A bound Run with an unsupported contract is blocked, never silently
+            # downgraded to the ordinary completion rules.
+            raise CollaborationError("unknown_contract_version")
         await events.seal_changes(session)
-        return {
+        context: dict[str, Any] = {
             "goal": space.goal,
             "goal_version": space.goal_version,
             "participant_id": str(binding.participant_id),
@@ -91,6 +96,19 @@ async def prepare(run_id: uuid.UUID, expected_head: uuid.UUID | None) -> dict[st
                 "note": "可按需读取本轮启动前已通过检查的信息交付；读取不等于采纳或执行。",
             },
         }
+        if contract is not None:
+            # The Worker only enables the handoff gate when the host advertises it.
+            context["handoff_version"] = contract.contract_version
+            if contract.task_kind == "recovery":
+                context["handoff_recovery"] = {
+                    "origin_run_id": str(contract.parent_run_id) if contract.parent_run_id else None,
+                    "recovery_index": contract.recovery_index,
+                    "source_message_id": (
+                        str(contract.source_message_id) if contract.source_message_id else None
+                    ),
+                    "note": "复用本方既有成果；缺失证据须显式补查或结束，不得声称仍然最新。",
+                }
+        return context
 
 
 async def require_session_mode(session_id: uuid.UUID, pipeline_id: str) -> None:
@@ -143,14 +161,24 @@ async def register_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> di
             if payload.get("revises_message_id")
             else None,
         )
+        # The obligation's outcome is committed with the message: a receipt can
+        # never exist for a rolled-back delivery, and prose cannot set it.
+        await handoff.record_registration(session, run_id=run_id, message=row)
         await events.seal_changes(session)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "message_id": str(row.id),
             "state": row.state,
             "published": False,
             "note": "登记成功；收尾、旁路和执行受理尚未完成",
         }
+        obligation = await handoff.for_run(session, run_id)
+        if obligation is not None:
+            result["handoff"] = {
+                "outcome": obligation.outcome,
+                "outcome_version": obligation.outcome_version,
+            }
+        return result
 
 
 async def witness_exit(run_id: uuid.UUID, exit_code: int | None) -> None:
@@ -279,9 +307,18 @@ async def finalize(run_id: uuid.UUID) -> bool:
         row = await session.get(sl.SuperLinkFinalization, run_id, with_for_update=True)
         if row is None or row.worker_exited_at is None:
             return False
-        if row.state in {"ready", "failed"}:
-            return row.state == "ready"
         run = await session.get(store.Run, run_id)
+        # Stage before any early return: the fact is committed with this
+        # transaction, and a later branch seals it alongside its own events.
+        settled = (
+            run is not None
+            and run.status not in {"queued", "running"}
+            and await handoff.settle_exit(session, run=run, finalization=row)
+        )
+        if row.state in {"ready", "failed"}:
+            if settled:
+                await events.seal_changes(session)
+            return row.state == "ready"
         if run is None or run.status in {"queued", "running"}:
             return False
         if (

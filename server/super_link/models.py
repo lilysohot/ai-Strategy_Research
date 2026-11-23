@@ -286,6 +286,95 @@ class SuperLinkFeedback(Base):
     held: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 
+class SuperLinkHandoff(Base):
+    """One Run's opt-in handoff obligation and its business outcome.
+
+    Deliberately not a column on ``runs`` and never inferred from model prose:
+    ``outcome`` is written by the host transaction that owns the fact, while
+    ``Run.status``/``SuperLinkFinalization.state`` keep their technical meaning.
+    """
+
+    __tablename__ = "super_link_handoffs"
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(store.Run.__table__.c.id), primary_key=True
+    )
+    space_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("super_link_spaces.id"), nullable=False
+    )
+    participant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    recipient_id: Mapped[uuid.UUID | None] = mapped_column()
+    contract_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    goal_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    task_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    obligation: Mapped[str] = mapped_column(String(16), nullable=False)
+    expected_relation: Mapped[str] = mapped_column(String(16), nullable=False)
+    request_id: Mapped[uuid.UUID | None] = mapped_column()
+    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("super_link_messages.id")
+    )
+    review_number: Mapped[int | None] = mapped_column(Integer)
+    root_run_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    parent_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey(store.Run.__table__.c.id))
+    recovery_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    recovery_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    outcome_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("super_link_messages.id"))
+    decision_key: Mapped[uuid.UUID | None] = mapped_column()
+    decision_json: Mapped[dict | None] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("root_run_id", "recovery_index", name="uq_sl_handoff_recovery"),
+        ForeignKeyConstraint(
+            ["participant_id", "space_id"],
+            ["super_link_participants.id", "super_link_participants.space_id"],
+        ),
+        ForeignKeyConstraint(
+            ["recipient_id", "space_id"],
+            ["super_link_participants.id", "super_link_participants.space_id"],
+        ),
+        Index("ix_super_link_handoffs_space_outcome", "space_id", "outcome", "run_id"),
+        Index("ix_super_link_handoffs_source_message", "source_message_id"),
+        CheckConstraint(
+            "contract_version = 1", name="ck_sl_handoff_contract_version"
+        ),
+        CheckConstraint(
+            "task_kind IN ('initial', 'execution', 'feedback', 'recovery', 'direct')",
+            name="ck_sl_handoff_task_kind",
+        ),
+        CheckConstraint("obligation IN ('none', 'resolve_handoff')", name="ck_sl_handoff_obligation"),
+        CheckConstraint(
+            "expected_relation IN ('delivery', 'reply', 'revision', 'none')",
+            name="ck_sl_handoff_relation",
+        ),
+        CheckConstraint(
+            "outcome IN ('not_required', 'pending', 'registered', 'ended', "
+            "'objection_recorded', 'missing', 'registration_failed')",
+            name="ck_sl_handoff_outcome",
+        ),
+        CheckConstraint(
+            "recovery_index IN (0, 1)", name="ck_sl_handoff_recovery_index"
+        ),
+        CheckConstraint("recovery_limit = 1", name="ck_sl_handoff_recovery_limit"),
+        CheckConstraint("outcome_version >= 1", name="ck_sl_handoff_outcome_version"),
+        CheckConstraint(
+            "(obligation = 'none') = (expected_relation = 'none')",
+            name="ck_sl_handoff_relation_obligation",
+        ),
+        CheckConstraint(
+            "(recovery_index = 1) = (parent_run_id IS NOT NULL)",
+            name="ck_sl_handoff_recovery_parent",
+        ),
+    )
+
+
 class SuperLinkRecoveryAction(Base):
     """Owner-authenticated, idempotent recovery decisions. Never an approval override."""
 

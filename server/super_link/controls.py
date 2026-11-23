@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from server import dispatch_outbox, store
 from server.config import get_config, run_dir_for
 from server.orchestrator import Orchestrator
-from server.super_link import events
+from server.super_link import events, handoff
 from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError
 from server.super_link.management import owned_space
@@ -162,6 +162,14 @@ async def control(user_id: uuid.UUID, space_id: uuid.UUID, request: ControlReque
                 )
             )
             await session.flush()
+            await handoff.create(
+                session,
+                run_id=rid,
+                space_id=space_id,
+                participant_id=peer.id,
+                goal_version=space.goal_version,
+                seed=handoff.direct_seed(),
+            )
             await dispatch_outbox.enqueue(
                 session,
                 run_id=rid,

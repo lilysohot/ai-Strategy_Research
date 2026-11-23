@@ -1567,7 +1567,11 @@ class Orchestrator:
             context = await prepare(run_uuid, params.get("_prior_head_run_id"))
             if context is not None:
                 params["_super_link"] = context
-                bridge = DeliveryBridge(run_uuid)
+                # Advertised only for a Run whose contract row was committed with
+                # its dispatch; legacy Runs keep the old socket surface.
+                bridge = DeliveryBridge(
+                    run_uuid, handoff_version=context.get("handoff_version")
+                )
                 params["_delivery_bridge"] = bridge
                 child_env["FRONTIER_SUPER_LINK_CHANNEL"] = await bridge.start()
                 # Public collaboration identity only; no peer history or credentials.
