@@ -21,18 +21,20 @@ from frontier_agent.core.loop_types import (
     LoopConfig,
     LoopPolicy,
     ToolCallIntervention,
+    ToolResult,
 )
 from frontier_agent.core.runtime.loop.agent_loop import run_agent_loop
 from plugins.tools.super_link import resolve_super_link_handoff
 from tests.test_team_atomic_delivery import turn_context
 from workflows._shared.handoff import (
     HANDOFF_KEY,
+    HANDOFF_TOOLS,
     HandoffContract,
     HandoffController,
     HandoffObserver,
     current_handoff,
 )
-from workflows._shared.handoff_channel import load_handoff_channel
+from workflows._shared.handoff_channel import load_handoff_channel, super_link_tool_names
 
 
 def contract_data(role="single", relation="reply", **changes):
@@ -92,10 +94,10 @@ class HostPort:
         }
 
 
-def controller(role="single", relation="reply", **changes):
+def controller(role="single", relation="reply", evidence_version=0, **changes):
     c = HandoffContract(**contract_data(role, relation, **changes))
     port = HostPort(c)
-    result = HandoffController(c, port)
+    result = HandoffController(c, port, evidence_version=evidence_version)
     result.bind("main", str(c.run_id), result.role_id)
     return result, port
 
@@ -390,6 +392,176 @@ async def test_legacy_or_absent_channel_does_not_contact_any_host():
     )
     with pytest.raises(ValueError, match="unknown_handoff_contract_version"):
         await load_handoff_channel('{"handoff_version":2}', run_id="unused", role="single")
+
+
+def test_v3_completion_condition_names_preparation_and_registration():
+    """A v3 Run is not done at preparation: the condition names the registration."""
+    c, _ = controller(evidence_version=3)
+
+    intervention = c.offer(turn_context(turn=1, max_turns=100))
+
+    text = intervention.inject_messages[0]
+    assert "prepare_super_link_evidence" in text
+    assert "register_super_link_delivery" in text
+    assert "A successful preparation is not a completed delivery" in text
+    assert "no extra sub-agent or subtask is required" in text
+    assert "declaration=no_material_facts" in text
+    assert "resolve_super_link_handoff" in text
+    assert "prepare_super_link_evidence" in intervention.allowed_tool_names
+
+
+def test_legacy_completion_condition_is_byte_identical():
+    """Legacy sockets gain no plan requirement: same window, same words."""
+    legacy, _ = controller(evidence_version=0)
+    v3, _ = controller(evidence_version=3)
+
+    text = legacy.offer(turn_context(turn=1, max_turns=100)).inject_messages[0]
+    assert "Completion condition" not in text
+    assert "preparation" not in text.lower()
+    assert legacy.offer(turn_context(turn=2, max_turns=100)).allowed_tool_names == HANDOFF_TOOLS
+    assert text != v3.offer(turn_context(turn=1, max_turns=100)).inject_messages[0]
+
+
+async def test_delivery_completion_needs_registration_not_preparation():
+    """The gate reads the host outcome, so a successful pack cannot satisfy it."""
+    c, port = controller(evidence_version=3)
+    observer = HandoffObserver(c, team=True)
+    ctx = turn_context(turn=1, max_turns=100)
+
+    with scope_for(c):
+        blocked = await observer.on_tool_call(ctx, {"name": "deliver_answer"})
+        assert blocked is not None and blocked.skip_is_error
+        # Preparation succeeded, but it is not an outcome the gate reads.
+        await observer.on_tool_result(
+            ctx,
+            ToolResult(
+                name="prepare_super_link_evidence",
+                args={},
+                result=json.dumps({"ok": True, "package_id": str(uuid4())}),
+                duration_ms=1,
+                tool_call_id="call_prepare",
+                is_error=False,
+            ),
+        )
+        still_blocked = await observer.on_tool_call(ctx, {"name": "deliver_answer"})
+        assert still_blocked is not None and still_blocked.skip_is_error
+        # A host receipt does satisfy it.
+        port.register()
+        await c.refresh()
+        assert c.resolved is True
+        assert await observer.on_tool_call(ctx, {"name": "deliver_answer"}) is None
+
+
+@pytest.mark.parametrize("error", ["prepare_budget_exhausted", "space_paused"])
+async def test_prepare_refusal_closes_the_preparation_window(error):
+    """Budget/pause is a stop condition: retrying preparation must be refused."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c, team=True)
+    ctx = turn_context(turn=1, max_turns=100)
+
+    with scope_for(c):
+        await observer.on_tool_result(
+            ctx,
+            ToolResult(
+                name="prepare_super_link_evidence",
+                args={},
+                result=json.dumps({"ok": False, "error": error}),
+                duration_ms=1,
+                tool_call_id="call_prepare",
+                is_error=True,
+            ),
+        )
+        assert c.prepare_blocked == error
+        retry = await observer.on_tool_call(ctx, {"name": "prepare_super_link_evidence"})
+        assert retry is not None and retry.skip_is_error
+        feedback = retry.skip_with_result
+        # Stopping preparation is not a completion credential: the obligation must
+        # still be closed with a host-confirmed outcome, exactly as
+        # ``agent_team.delivery`` demands.
+        assert await observer.on_tool_call(ctx, {"name": "deliver_answer"}) is not None
+        assert await observer.on_tool_call(ctx, {"name": "resolve_super_link_handoff"}) is None
+
+    note = c.offer(turn_context(turn=2, max_turns=100))
+    assert "prepare_super_link_evidence" not in note.allowed_tool_names
+    text = note.inject_messages[0]
+    assert "preparation stopped" in text
+    # Reuse what was already packed, or close the obligation; never rewrite the
+    # claim just because the host refused to prepare more.
+    assert "still valid" in text
+    assert "resolve_super_link_handoff" in text
+    assert "do not switch to declaration=no_material_facts" in text
+    assert "rewrite the body" in text
+    # The refusal the model actually receives on a retry must say the same thing,
+    # because that is the surface it sees when the tool is blocked.
+    guidance = c.stopped_guidance()
+    # The declaration is only ever mentioned inside the prohibition.
+    assert guidance.index("do not switch") < guidance.index("declaration=no_material_facts")
+    assert guidance in text
+    assert guidance in feedback
+    # The old escape-hatch wording is gone from both surfaces.
+    assert "or resolve_super_link_handoff" not in feedback
+    assert "instead of preparing again" not in feedback
+
+
+_COLLABORATION_TOOLS = {
+    "register_super_link_delivery",
+    "read_super_link_inbox",
+    "prepare_super_link_evidence",
+    "resolve_super_link_handoff",
+}
+
+
+@pytest.mark.parametrize("pipeline_id", ["agent_team", "agent_team_report", "stateful-react-agent"])
+def test_plain_profile_offers_no_collaboration_tools(pipeline_id):
+    """An ordinary Run is a lone researcher: nothing in its surface talks to a peer."""
+    from server.profile import build_profile_overrides
+
+    for business in (False, True):
+        agent = build_profile_overrides(has_investment_context=business, pipeline_id=pipeline_id)[
+            "agent"
+        ]
+        offered = set(agent.get("agent_tools") or agent.get("main_agent_tools") or [])
+        offered |= set(agent.get("sub_agent_tools") or [])
+        assert offered, "the profile surface must exist for this check to mean anything"
+        assert not (offered & _COLLABORATION_TOOLS)
+
+
+def test_absent_channel_adds_no_tool():
+    assert super_link_tool_names(None, handoff_required=True) == []
+
+
+def test_legacy_channel_keeps_its_delivery_surface_and_gains_nothing():
+    """Legacy sockets get registration and inbox; v3 preparation is never implied."""
+    legacy = '{"address":"x","token":"y"}'
+    assert super_link_tool_names(legacy, handoff_required=False) == [
+        "register_super_link_delivery",
+        "read_super_link_inbox",
+    ]
+    # An obligation is the only reason a legacy Run needs the resolution tool.
+    assert super_link_tool_names(legacy, handoff_required=True) == [
+        "register_super_link_delivery",
+        "read_super_link_inbox",
+        "resolve_super_link_handoff",
+    ]
+
+
+def test_v3_channel_adds_preparation_only():
+    v3 = '{"address":"x","token":"y","handoff_version":1,"evidence_version":3}'
+    names = super_link_tool_names(v3, handoff_required=False)
+    assert names == [
+        "register_super_link_delivery",
+        "read_super_link_inbox",
+        "prepare_super_link_evidence",
+    ]
+    # Order is the worker's append order, and every name appears once.
+    assert len(set(names)) == len(names)
+    assert super_link_tool_names(v3, handoff_required=True)[-1] == "resolve_super_link_handoff"
+
+
+def test_unparsable_channel_offers_no_v3_tool():
+    """A malformed advertisement cannot upgrade a Run to the v3 surface."""
+    names = super_link_tool_names("not-json", handoff_required=False)
+    assert names == ["register_super_link_delivery", "read_super_link_inbox"]
 
 
 async def test_wrong_run_cannot_load_other_host_capability(channel):

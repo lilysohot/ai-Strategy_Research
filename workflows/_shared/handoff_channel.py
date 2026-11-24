@@ -9,6 +9,34 @@ from uuid import UUID
 from plugins.tools.super_link import exchange_channel
 from workflows._shared.handoff import HandoffContract, HandoffController
 
+#: Every delivered Run gets these; they predate the evidence contract.
+SUPER_LINK_TOOL_NAMES = ("register_super_link_delivery", "read_super_link_inbox")
+
+
+def super_link_tool_names(channel: str | None, *, handoff_required: bool) -> list[str]:
+    """Super-link tools this Run may hold, in the order the worker appends them.
+
+    A legacy socket keeps exactly its existing surface: registration and inbox
+    always, handoff resolution only when an obligation actually exists, and
+    nothing v3 unless the host advertised ``evidence_version >= 3`` (offering
+    ``prepare_super_link_evidence`` without it would advertise an operation the
+    channel then refuses). An absent channel adds nothing at all.
+    """
+    if not channel:
+        return []
+    try:
+        connection: Any = json.loads(channel)
+    except (TypeError, ValueError):
+        connection = {}
+    if not isinstance(connection, dict):
+        connection = {}
+    names = list(SUPER_LINK_TOOL_NAMES)
+    if int(connection.get("evidence_version") or 0) >= 3:
+        names.append("prepare_super_link_evidence")
+    if handoff_required:
+        names.append("resolve_super_link_handoff")
+    return names
+
 
 class ChannelHandoffPort:
     def __init__(self, connection: dict[str, Any]) -> None:
@@ -45,6 +73,10 @@ async def load_handoff_channel(
     contract = HandoffContract.model_validate(payload.get("contract"))
     if contract.run_id != UUID(run_id) or contract.role != role:
         raise ValueError("contract_binding_mismatch")
-    controller = HandoffController(contract, ChannelHandoffPort(connection))
+    controller = HandoffController(
+        contract,
+        ChannelHandoffPort(connection),
+        evidence_version=int(connection.get("evidence_version") or 0),
+    )
     controller.accept(payload)
     return controller

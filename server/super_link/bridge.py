@@ -15,14 +15,16 @@ from server.super_link.handoff import (
     status_from_worker,
 )
 from server.super_link.inbox import read_from_worker
-from server.super_link.runtime import register_from_worker
+from server.super_link.runtime import prepare_from_worker, register_from_worker
 
 # Capability surface of one Run. A legacy socket simply never advertises the
 # handoff version, so these operations are unreachable without a contract.
 _HANDOFF_OPERATIONS = frozenset({"handoff_contract", "handoff_status", "resolve_handoff"})
+_EVIDENCE_OPERATIONS = frozenset({"prepare_evidence"})
 _OPERATIONS = {
     "register": register_from_worker,
     "read_inbox": read_from_worker,
+    "prepare_evidence": prepare_from_worker,
     "handoff_contract": contract_from_worker,
     "handoff_status": status_from_worker,
     "resolve_handoff": resolve_from_worker,
@@ -30,9 +32,16 @@ _OPERATIONS = {
 
 
 class DeliveryBridge:
-    def __init__(self, run_id: uuid.UUID, *, handoff_version: int | None = None) -> None:
+    def __init__(
+        self,
+        run_id: uuid.UUID,
+        *,
+        handoff_version: int | None = None,
+        evidence_version: int | None = None,
+    ) -> None:
         self.run_id = run_id
         self.handoff_version = handoff_version
+        self.evidence_version = evidence_version
         self.address = f"frontier-super-link-{uuid.uuid4().hex}"
         self.token = secrets.token_urlsafe(32)
         self.server: asyncio.Server | None = None
@@ -45,6 +54,8 @@ class DeliveryBridge:
         if self.handoff_version is not None:
             # Only advertised after the host's table, transaction and RPC exist.
             connection["handoff_version"] = self.handoff_version
+        if (self.evidence_version or 0) >= 3:
+            connection["evidence_version"] = self.evidence_version
         return json.dumps(connection)
 
     async def close(self) -> None:
@@ -65,9 +76,13 @@ class DeliveryBridge:
                     raise CollaborationError("unknown_delivery_operation")
                 if operation in _HANDOFF_OPERATIONS and self.handoff_version != 1:
                     raise CollaborationError("unknown_delivery_operation")
+                if operation in _EVIDENCE_OPERATIONS and (self.evidence_version or 0) < 3:
+                    raise CollaborationError("unknown_delivery_operation")
                 result = await asyncio.wait_for(handler(self.run_id, request["payload"]), 20)
         except CollaborationError as exc:
             result = {"ok": False, "error": str(exc)}
+            if exc.detail:
+                result["detail"] = exc.detail
         except Exception:
             # Never expose DB exceptions, SQL parameters or secrets.
             pass

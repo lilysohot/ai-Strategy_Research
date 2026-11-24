@@ -54,25 +54,81 @@ def _store(hit: dict[str, Any]) -> str:
     return digest
 
 
-def _load(digest: str, doc_id: str | None) -> dict[str, Any]:
+def _hit_from_raw(
+    digest: str,
+    raw: bytes,
+    doc_id: str | None,
+    expected_target: str | None,
+) -> dict[str, Any]:
+    if len(raw) > _MAX_BYTES or hashlib.sha256(raw).hexdigest() != digest:
+        raise SearchReferenceError("search_receipt_integrity_error")
+    target = (
+        expected_target
+        if expected_target is not None
+        else os.environ.get("CORPUS_TARGET_DB", "")
+    )
     try:
-        with (_root() / (digest + ".json")).open("rb") as stream:
-            raw = stream.read(_MAX_BYTES + 1)
-        if len(raw) > _MAX_BYTES or hashlib.sha256(raw).hexdigest() != digest:
-            raise SearchReferenceError("search_receipt_integrity_error")
         record = json.loads(raw)
         hit = record["hit"]
         if (
             record["version"] != 1
-            or record["target"] != os.environ.get("CORPUS_TARGET_DB", "")
+            or record["target"] != target
             or (doc_id is not None and hit["doc_id"] != doc_id)
             or hit["doc_id"] != "cv2:" + hit["build_id"]
             or hit.get("evidence_contract") not in (None, "native-search-evidence-v1")
         ):
             raise SearchReferenceError("search_receipt_binding_mismatch")
         return hit
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError) as exc:
         raise SearchReferenceError("search_receipt_unavailable_or_invalid") from exc
+
+
+def _load(
+    digest: str,
+    doc_id: str | None,
+    *,
+    root: Path | None = None,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
+    base = Path(root) if root is not None else _root()
+    try:
+        with (base / (digest + ".json")).open("rb") as stream:
+            raw = stream.read(_MAX_BYTES + 1)
+    except OSError as exc:
+        raise SearchReferenceError("search_receipt_unavailable_or_invalid") from exc
+    return _hit_from_raw(digest, raw, doc_id, expected_target)
+
+
+def parse_evidence_selection(
+    ref: str,
+    raw: bytes,
+    *,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
+    """Bind one already-read receipt to its document, block and exact text."""
+    match = _EVIDENCE.fullmatch(ref) if isinstance(ref, str) else None
+    if not match:
+        raise SearchReferenceError("invalid_search_evidence_reference")
+    hit = _hit_from_raw(match[1], raw, None, expected_target)
+    return _selection_from_hit(hit, ref)
+
+
+def _selection_from_hit(hit: dict[str, Any], ref: str) -> dict[str, Any]:
+    from plugins.corpus.search_evidence import search_evidence_items
+
+    match = _EVIDENCE.fullmatch(ref)
+    items = search_evidence_items(hit)
+    index = int(match[2]) if match else -1
+    if index < 0 or index >= len(items):
+        raise SearchReferenceError("search_evidence_member_missing")
+    item = items[index]
+    return {
+        "doc_id": hit["doc_id"],
+        "locator": item["locator"],
+        "quote": item["text"],
+        "source_start": item["fragment"]["start"],
+        "source_end": item["fragment"]["end"],
+    }
 
 
 def resolve_scope(doc_id: str, ref: str) -> dict[str, Any]:
@@ -103,14 +159,22 @@ def resolve_scope_by_ref(ref: str) -> dict[str, Any]:
     return hit
 
 
-def resolve_evidence(doc_id: str, ref: str) -> dict[str, Any]:
+def resolve_evidence(
+    doc_id: str,
+    ref: str,
+    *,
+    root: Path | None = None,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
     """Restore an excerpt's canonical locator and full verification metadata."""
     from plugins.corpus.search_evidence import search_evidence_items
 
     match = _EVIDENCE.fullmatch(ref) if isinstance(ref, str) else None
     if not match:
         raise SearchReferenceError("invalid_search_evidence_reference")
-    items = search_evidence_items(_load(match[1], doc_id))
+    items = search_evidence_items(
+        _load(match[1], doc_id, root=root, expected_target=expected_target)
+    )
     index = int(match[2])
     if index >= len(items):
         raise SearchReferenceError("search_evidence_member_missing")
@@ -124,20 +188,18 @@ def canonical_locator(doc_id: str, locator: str) -> str:
     return locator
 
 
-def resolve_evidence_selection(ref: str) -> dict[str, Any]:
+def resolve_evidence_selection(
+    ref: str,
+    *,
+    root: Path | None = None,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
     """Bind an ID-only selection to its original document, block and exact text."""
     match = _EVIDENCE.fullmatch(ref) if isinstance(ref, str) else None
     if not match:
         raise SearchReferenceError("invalid_search_evidence_reference")
-    hit = _load(match[1], None)
-    item = resolve_evidence(hit["doc_id"], ref)
-    return {
-        "doc_id": hit["doc_id"],
-        "locator": item["locator"],
-        "quote": item["text"],
-        "source_start": item["fragment"]["start"],
-        "source_end": item["fragment"]["end"],
-    }
+    hit = _load(match[1], None, root=root, expected_target=expected_target)
+    return _selection_from_hit(hit, ref)
 
 
 def offered_hit(hit: dict[str, Any]) -> dict[str, Any]:

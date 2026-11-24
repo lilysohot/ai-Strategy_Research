@@ -34,7 +34,7 @@ from pathlib import Path
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from server import store
 from server.config import get_config
@@ -53,9 +53,7 @@ SCHEMA_AMBIGUOUS = "schema_ambiguous"
 SCHEMA_UNREADABLE = "schema_unreadable"
 DATA_ROOT_UNWRITABLE = "data_root_unwritable"
 
-_REVISION_RE = re.compile(
-    r"^revision(?:\s*:\s*[^=]+)?\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE
-)
+_REVISION_RE = re.compile(r"^revision(?:\s*:\s*[^=]+)?\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
 _DOWN_REVISION_RE = re.compile(
     r"^down_revision(?:\s*:\s*[^=]+)?\s*=\s*(?:[\"']([^\"']+)[\"']|\(([^)]*)\)|None)",
     re.MULTILINE,
@@ -80,7 +78,7 @@ def _versions_dir() -> Path:
     return Path(__file__).resolve().parent / "alembic" / "versions"
 
 
-def migration_graph() -> dict[str, tuple[str, ...]]:
+def migration_graph(versions_dir: Path | None = None) -> dict[str, tuple[str, ...]]:
     """Map ``revision -> its down_revisions`` from the migration scripts.
 
     Parsed from source rather than imported: the migration files are named with a
@@ -89,7 +87,7 @@ def migration_graph() -> dict[str, tuple[str, ...]]:
     of side effects from executing migration code.
     """
     graph: dict[str, tuple[str, ...]] = {}
-    for path in sorted(_versions_dir().glob("*.py")):
+    for path in sorted((versions_dir or _versions_dir()).glob("*.py")):
         source = path.read_text(encoding="utf-8")
         match = _REVISION_RE.search(source)
         if match is None:
@@ -225,10 +223,82 @@ async def storage_readiness(*, data_root: Path | None = None) -> Readiness:
             detail["missing_tables"] = ",".join(absent)
             return Readiness(ok=False, reasons=(SCHEMA_MISSING,), detail=detail)
 
+    if get_config().super_link_enabled:
+        optional = await _super_link_schema_readiness()
+        detail.update(optional.detail)
+        if not optional.ok:
+            return Readiness(ok=False, reasons=optional.reasons, detail=detail)
+
     root_reason = probe_data_root(data_root)
     if root_reason is not None:
         return Readiness(ok=False, reasons=(root_reason,), detail=detail)
     return Readiness(ok=True, detail=detail)
+
+
+async def _super_link_schema_readiness() -> Readiness:
+    """Check the opt-in migration chain AND columns; never repair or stamp it.
+
+    Complete unstamped SQLite schemas remain usable by isolated tests. PostgreSQL
+    deployments require an explicit migration stamp, even if create_all happened
+    to create some tables. A head stamp alone cannot hide a partial schema.
+    """
+    from server.super_link.models import Base as SuperLinkBase
+
+    graph = migration_graph(Path(__file__).parent / "super_link" / "alembic" / "versions")
+    parents = {parent for downs in graph.values() for parent in downs}
+    heads = sorted(set(graph) - parents)
+    detail = {"super_link_expected_head": ",".join(heads)}
+    if len(heads) != 1:
+        return Readiness(False, ("super_link_schema_ambiguous",), detail)
+
+    def probe(conn: Connection) -> tuple[bool, tuple[str, ...], list[str], list[str]]:
+        inspector = inspect(conn)
+        tables = set(inspector.get_table_names())
+        stamped = "super_link_alembic_version" in tables
+        revisions = (
+            tuple(
+                conn.execute(text("SELECT version_num FROM super_link_alembic_version")).scalars()
+            )
+            if stamped
+            else ()
+        )
+        missing_tables: list[str] = []
+        missing_columns: list[str] = []
+        for name, table in SuperLinkBase.metadata.tables.items():
+            if not name.startswith("super_link_"):
+                continue
+            if name not in tables:
+                missing_tables.append(name)
+                continue
+            actual = {column["name"] for column in inspector.get_columns(name)}
+            missing_columns.extend(
+                f"{name}.{column}" for column in set(table.columns.keys()) - actual
+            )
+        return stamped, revisions, sorted(missing_tables), sorted(missing_columns)
+
+    try:
+        async with store.get_engine().connect() as conn:
+            stamped, revisions, tables, columns = await conn.run_sync(probe)
+            sqlite = conn.dialect.name == "sqlite"
+    except SQLAlchemyError:
+        return Readiness(False, ("super_link_schema_unreadable",), detail)
+
+    detail["super_link_current_revision"] = ",".join(revisions)
+    if stamped:
+        if len(revisions) > 1:
+            return Readiness(False, ("super_link_schema_ambiguous",), detail)
+        if not revisions:
+            return Readiness(False, ("super_link_schema_missing",), detail)
+        if revisions != tuple(heads):
+            reason = "behind" if revisions[0] in graph else "ahead"
+            return Readiness(False, (f"super_link_schema_{reason}",), detail)
+    elif not sqlite:
+        return Readiness(False, ("super_link_schema_missing",), detail)
+    if tables or columns:
+        detail["super_link_missing_tables"] = ",".join(tables)
+        detail["super_link_missing_columns"] = ",".join(columns)
+        return Readiness(False, ("super_link_schema_missing",), detail)
+    return Readiness(True, detail=detail)
 
 
 def _is_ancestor(candidate: str, descendant: str) -> bool:
@@ -263,6 +333,12 @@ _SCHEMA_REMEDY = "run `alembic upgrade head` against this database before starti
 
 def _remedy(reasons: tuple[str, ...]) -> str:
     for reason in reasons:
+        if reason.startswith("super_link_schema_"):
+            return (
+                "check the optional schema and run `alembic -c "
+                "server/super_link/alembic.ini upgrade head` before starting; "
+                "reconcile partial schemas first, never stamp over missing structures"
+            )
         if reason in _REMEDIES:
             return _REMEDIES[reason]
     return _SCHEMA_REMEDY

@@ -759,7 +759,7 @@ async def run_once(args: argparse.Namespace) -> int:
         overrides["agent"][target_key] = [*overrides["agent"][target_key], *extra]
 
     from workflows._shared.handoff import HANDOFF_KEY
-    from workflows._shared.handoff_channel import load_handoff_channel
+    from workflows._shared.handoff_channel import load_handoff_channel, super_link_tool_names
 
     handoff = await load_handoff_channel(
         os.environ.get("FRONTIER_SUPER_LINK_CHANNEL"), run_id=args.run_id,
@@ -771,9 +771,10 @@ async def run_once(args: argparse.Namespace) -> int:
             dict.fromkeys(
                 [
                     *overrides["agent"][target_key],
-                    "register_super_link_delivery",
-                    "read_super_link_inbox",
-                    *(["resolve_super_link_handoff"] if handoff and handoff.required else []),
+                    *super_link_tool_names(
+                        os.environ["FRONTIER_SUPER_LINK_CHANNEL"],
+                        handoff_required=bool(handoff and handoff.required),
+                    ),
                 ]
             )
         )

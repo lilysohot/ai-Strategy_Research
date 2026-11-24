@@ -7,6 +7,7 @@ main execution scope; planning, members and reporter loops cannot inherit it.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Mapping
 from typing import Any, Literal, Protocol
@@ -31,9 +32,15 @@ HANDOFF_TOOLS = (
     "register_super_link_delivery",
     "resolve_super_link_handoff",
     "read_super_link_inbox",
+    # Only bound for Runs whose host advertised the v3 evidence contract; listing
+    # it here just keeps preparation available inside the handoff window.
+    "prepare_super_link_evidence",
     "read_file",
 )
 RESOLVED = frozenset({"not_required", "registered", "ended", "objection_recorded"})
+#: Preparation refusals that make "prepare again" pointless. Budget and pause are
+#: termination conditions, not invitations to retry with a different selection.
+PREPARE_BLOCKING_ERRORS = frozenset({"prepare_budget_exhausted", "space_paused"})
 
 
 class HandoffContract(BaseModel):
@@ -140,7 +147,9 @@ class HandoffPort(Protocol):
 class HandoffController:
     """Bounded finishing state and validated host snapshots for one Run."""
 
-    def __init__(self, contract: HandoffContract, port: HandoffPort) -> None:
+    def __init__(
+        self, contract: HandoffContract, port: HandoffPort, *, evidence_version: int = 0
+    ) -> None:
         self.contract = contract
         self.port = port
         self.status = HandoffStatus(
@@ -150,9 +159,15 @@ class HandoffController:
         self.error: str | None = None
         self.task_id: str | None = None
         self.role_id = "agent_team_main" if contract.role == "team" else "stateful_react"
+        #: The version frozen when this Run was dispatched. It decides whether the
+        #: completion condition mentions preparation at all, never the live setting.
+        self.evidence_version = max(0, int(evidence_version or 0))
         self.requested = False
         self.attempts = 0
         self.exhausted = False
+        #: Set when the host refused preparation for budget/pause. The window then
+        #: stops offering the tool, so a plan cannot loop on a dead operation.
+        self.prepare_blocked: str | None = None
         self.deadline: float | None = None
         self._poll_turn: int | None = None
         self._offer_turn: int | None = None
@@ -307,9 +322,58 @@ class HandoffController:
                 + self.contract.model_dump_json()
                 + " Current host outcome/version: "
                 + self.status.model_dump_json()
+                + self._completion_note()
             ],
-            allowed_tool_names=HANDOFF_TOOLS,
+            allowed_tool_names=self._available_tools(),
         )
+
+    def stopped_guidance(self) -> str:
+        """What to do once the host refuses further preparation.
+
+        One source for both surfaces — the window note and the refusal returned
+        when the model retries the tool. A refusal for budget or pause says
+        nothing about whether the answer states external facts, so it must never
+        read as permission to switch declaration.
+        """
+        return (
+            "If a package you already prepared is still valid, register with it. Otherwise "
+            "close the handoff with resolve_super_link_handoff and record ended/objection. A "
+            "budget or pause refusal says nothing about whether the answer states external "
+            "facts: do not switch to declaration=no_material_facts to escape the requirement, "
+            "and do not rewrite the body to fit a declaration."
+        )
+
+    def _completion_note(self) -> str:
+        """What "done" means for this Run. Empty unless the Run advertised v3.
+
+        A legacy or plain Run must keep byte-identical instructions, so the note
+        is gated on the frozen version rather than on the live configuration.
+        """
+        if self.prepare_blocked:
+            return (
+                "\n[evidence preparation stopped] The host refused further preparation ("
+                + self.prepare_blocked
+                + "). Do not retry it. "
+                + self.stopped_guidance()
+                + " If the host cannot be reached, the bounded attempt limit ends this window "
+                "with the delivery left unconfirmed."
+            )
+        if self.evidence_version < 3:
+            return ""
+        return (
+            "\nCompletion condition for this Run: select the necessary materials, call "
+            "prepare_super_link_evidence, then register with register_super_link_delivery. "
+            "A successful preparation is not a completed delivery. Keep the plan you already "
+            "have; no extra sub-agent or subtask is required. declaration=no_material_facts "
+            "remains a legal exit, and ending/objecting still goes through "
+            "resolve_super_link_handoff. If preparation is refused for budget or pause, stop "
+            "and close the obligation instead of preparing again."
+        )
+
+    def _available_tools(self) -> tuple[str, ...]:
+        if self.prepare_blocked:
+            return tuple(n for n in HANDOFF_TOOLS if n != "prepare_super_link_evidence")
+        return HANDOFF_TOOLS
 
     def result(self) -> dict[str, Any]:
         outcome = self.status.outcome
@@ -361,6 +425,13 @@ RECOVERY_ALLOWED_TOOLS = frozenset(
         "register_super_link_delivery",
         "resolve_super_link_handoff",
         "read_super_link_inbox",
+        # Preparation is not itself a business side effect: it only packs bytes the
+        # host already authorized, and its own gates stay in force — the channel
+        # refuses ``prepare_evidence`` unless the Run advertised v3, and the host
+        # still enforces permission, source kind, byte budget and per-Run attempt
+        # limits. Excluding it here would make a v3 recovery Run unable to deliver
+        # anything but a package-less claim.
+        "prepare_super_link_evidence",
         # read-only research and market data
         "web_search",
         "web_fetch",
@@ -514,6 +585,16 @@ class HandoffObserver(BaseObserver):
                 ),
                 skip_is_error=True,
             )
+        if c.prepare_blocked and name == "prepare_super_link_evidence":
+            return ToolCallIntervention(
+                skip_with_result=(
+                    "Preparation already stopped ("
+                    + c.prepare_blocked
+                    + "); do not retry it. "
+                    + c.stopped_guidance()
+                ),
+                skip_is_error=True,
+            )
         if (c.exhausted and name in HANDOFF_TOOLS) or (
             not self.team and c.requested and c.resolved
         ):
@@ -537,6 +618,10 @@ class HandoffObserver(BaseObserver):
                 skip_is_error=True,
             )
         in_phase = c._offer_turn == ctx.turn and not c.resolved
+        # Completion needs a host-confirmed outcome, exactly like
+        # ``agent_team.delivery`` enforces. A stopped preparation is not a
+        # credential: the Run must still close the obligation (or reach the
+        # bounded exhaustion path) before final prose is accepted.
         if (in_phase and name not in HANDOFF_TOOLS) or (
             name == "deliver_answer" and not c.resolved and not c.exhausted
         ):
@@ -545,6 +630,26 @@ class HandoffObserver(BaseObserver):
                 skip_with_result="Formal handoff is unconfirmed; use its tools before final prose.",
                 skip_is_error=True,
             )
+        return None
+
+    async def on_tool_result(self, ctx: TurnContext, result: Any) -> None:
+        """A budget or pause refusal ends preparation for this Run.
+
+        Without this the window would keep offering the tool and the model would
+        keep retrying a refused operation to satisfy a plan item.
+        """
+        c = current_handoff()
+        if c is None or c is not self.controller or not c.required or c.prepare_blocked:
+            return None
+        if getattr(result, "name", None) != "prepare_super_link_evidence":
+            return None
+        try:
+            payload = json.loads(getattr(result, "result", "") or "{}")
+        except (TypeError, ValueError):
+            return None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if error in PREPARE_BLOCKING_ERRORS:
+            c.prepare_blocked = str(error)
         return None
 
     async def on_loop_end(self, result: AgentLoopResult) -> None:

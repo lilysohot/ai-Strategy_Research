@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,15 +20,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server import artifacts, store
+from server.config import run_dir_for
 from server.run_modes import pipeline_for_mode
-from server.super_link import events, handoff, service
+from server.super_link import events, handoff, safe_fs, service
 from server.super_link import models as sl
 from server.super_link.contracts import (
     CollaborationError,
     EvidenceDelivery,
+    PackageDelivery,
     SenderBinding,
     parse_content,
 )
+from server.super_link.evidence import sha256_bytes
+from server.super_link.sources import RunTrees
 
 
 async def binding_for(session: AsyncSession, run_id: uuid.UUID) -> SenderBinding | None:
@@ -43,6 +49,13 @@ async def binding_for(session: AsyncSession, run_id: uuid.UUID) -> SenderBinding
         raise CollaborationError("invalid_sender_binding")
     if run.pipeline_id != pipeline_for_mode(member.role):
         raise CollaborationError("participant_mode_mismatch")
+    owner = await session.get(store.User, run.user_id)
+    if owner is None or owner.status != "active":
+        # A disabled owner's Run may not keep producing or accepting deliveries.
+        raise CollaborationError("registration_closed")
+    research = await session.get(store.Session, run.session_id)
+    if research is not None and research.deleted_at is not None:
+        raise CollaborationError("session_not_available")
     return SenderBinding(run.user_id, member.space_id, member.id, run.id)
 
 
@@ -56,16 +69,28 @@ async def prepare(run_id: uuid.UUID, expected_head: uuid.UUID | None) -> dict[st
         if run is None or run.status not in {"queued", "running"}:
             raise CollaborationError("run_not_launchable")
         space = await session.get(sl.SuperLinkSpace, binding.space_id, with_for_update=True)
-        dispatch = await session.scalar(select(store.RunDispatch).where(store.RunDispatch.run_id == run_id))
+        dispatch = await session.scalar(
+            select(store.RunDispatch).where(store.RunDispatch.run_id == run_id)
+        )
         # A pause drains work already handed to the orchestrator. The dispatch
         # fence serializes that handoff with pause; stop never grants this exception.
         admitted = dispatch is not None and dispatch.status in {"claimed", "dispatched"}
-        if space is None or space.control_state in {"stopping", "stopped"} or (space.paused and not admitted):
+        if (
+            space is None
+            or space.control_state in {"stopping", "stopped"}
+            or (space.paused and not admitted)
+        ):
             raise CollaborationError("space_paused")
         old = await session.get(sl.SuperLinkFinalization, run_id)
         if old is not None:
             raise CollaborationError("run_already_prepared")
-        finalization = sl.SuperLinkFinalization(run_id=run_id, expected_head_run_id=expected_head)
+        from server.config import get_config
+
+        finalization = sl.SuperLinkFinalization(
+            run_id=run_id,
+            expected_head_run_id=expected_head,
+            evidence_version=max(0, int(get_config().super_link_evidence_contract or 0)),
+        )
         session.add(finalization)
         from server.super_link.inbox import freeze_access
 
@@ -86,6 +111,7 @@ async def prepare(run_id: uuid.UUID, expected_head: uuid.UUID | None) -> dict[st
             raise CollaborationError("unknown_contract_version")
         await events.seal_changes(session)
         context: dict[str, Any] = {
+            "evidence_version": finalization.evidence_version or 0,
             "goal": space.goal,
             "goal_version": space.goal_version,
             "participant_id": str(binding.participant_id),
@@ -101,7 +127,9 @@ async def prepare(run_id: uuid.UUID, expected_head: uuid.UUID | None) -> dict[st
             context["handoff_version"] = contract.contract_version
             if contract.task_kind == "recovery":
                 context["handoff_recovery"] = {
-                    "origin_run_id": str(contract.parent_run_id) if contract.parent_run_id else None,
+                    "origin_run_id": str(contract.parent_run_id)
+                    if contract.parent_run_id
+                    else None,
                     "recovery_index": contract.recovery_index,
                     "source_message_id": (
                         str(contract.source_message_id) if contract.source_message_id else None
@@ -121,6 +149,26 @@ async def require_session_mode(session_id: uuid.UUID, pipeline_id: str) -> None:
         )
         if member is not None and pipeline_id != pipeline_for_mode(member.role):
             raise CollaborationError("participant_mode_mismatch")
+
+
+def _check_evidence_contract(content: Any, advertised: int | None) -> None:
+    """Fail closed on version/declaration mismatch; never accept a silent degrade.
+
+    ``advertised`` is the version frozen for this Run at dispatch, not the current
+    global setting: a config change must not enable or disable an existing Run.
+    """
+    enabled = (advertised or 0) >= 3
+    if enabled and not isinstance(content, PackageDelivery):
+        raise CollaborationError("evidence_contract_required")
+    if not enabled and isinstance(content, PackageDelivery):
+        raise CollaborationError("evidence_contract_not_advertised")
+    if not isinstance(content, PackageDelivery):
+        return
+    if (
+        content.declaration in {"materials_support", "independent_verification"}
+        and content.package is None
+    ):
+        raise CollaborationError("evidence_package_required")
 
 
 async def register_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
@@ -150,12 +198,15 @@ async def register_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> di
             or run.status not in {"queued", "running"}
         ):
             raise CollaborationError("registration_closed")
+        content = parse_content(payload["content"])
+        finalization = await session.get(sl.SuperLinkFinalization, run_id)
+        _check_evidence_contract(content, finalization.evidence_version if finalization else 0)
         row = await service.register(
             session,
             binding=binding,
             recipient_id=uuid.UUID(payload["recipient_id"]),
             registration_key=uuid.UUID(payload["registration_key"]),
-            content=parse_content(payload["content"]),
+            content=content,
             in_reply_to=uuid.UUID(payload["in_reply_to"]) if payload.get("in_reply_to") else None,
             revises_message_id=uuid.UUID(payload["revises_message_id"])
             if payload.get("revises_message_id")
@@ -181,6 +232,18 @@ async def register_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> di
         return result
 
 
+async def prepare_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
+    """Stable entry point for the ``prepare_evidence`` channel operation.
+
+    Implementation lives in ``prepare`` so that the three-phase transaction and
+    the source readers stay readable; this wrapper keeps the documented host
+    surface (``runtime.prepare_from_worker``) and avoids an import cycle.
+    """
+    from server.super_link.prepare import prepare_from_worker as _prepare
+
+    return await _prepare(run_id, payload)
+
+
 async def witness_exit(run_id: uuid.UUID, exit_code: int | None) -> None:
     """Called only after the parent observed process exit; safe to retry."""
     if exit_code is None:
@@ -194,9 +257,7 @@ async def witness_exit(run_id: uuid.UUID, exit_code: int | None) -> None:
                 row.state = "pending"
             binding = await binding_for(session, run_id)
             if binding is not None:
-                await _stage_finalization(
-                    session, binding, row, phase="witness_exit", version="1"
-                )
+                await _stage_finalization(session, binding, row, phase="witness_exit", version="1")
                 await events.seal_changes(session)
 
 
@@ -208,9 +269,7 @@ async def launch_failed(run_id: uuid.UUID) -> None:
             row.state, row.error_code = "failed", "worker_launch_failed"
             binding = await binding_for(session, run_id)
             if binding is not None:
-                await _stage_finalization(
-                    session, binding, row, phase="launch_failed", version="1"
-                )
+                await _stage_finalization(session, binding, row, phase="launch_failed", version="1")
                 await events.seal_changes(session)
 
 
@@ -281,6 +340,150 @@ async def snapshot_evidence(
                 text=text,
             )
         )
+
+
+def _parse_source_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or value in {"", "unknown"}:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _read_package_item(
+    run_id: uuid.UUID, package_id: uuid.UUID, file_name: str, limit: int
+) -> bytes:
+    """Read one staged item through non-following descriptors, like preparation."""
+    if not file_name or "/" in file_name or file_name in {".", ".."}:
+        raise CollaborationError("package_corrupt")
+    trees = RunTrees(run_id=run_id, run_dir=run_dir_for(run_id.hex))
+    try:
+        parent = safe_fs.open_chain(
+            trees.run_dir,
+            ("ws", "outputs", "scratch", "superlink-evidence", str(package_id), "v1"),
+        )
+    except OSError as exc:
+        raise CollaborationError("package_corrupt") from exc
+    try:
+        return safe_fs.read_child(parent, file_name, limit)
+    except OSError as exc:
+        raise CollaborationError("package_corrupt") from exc
+    finally:
+        os.close(parent)
+
+
+async def snapshot_package_evidence(
+    session: AsyncSession, message: sl.SuperLinkMessage, content: PackageDelivery
+) -> None:
+    """Write the five credibility columns from the manifest, in this transaction.
+
+    Each item file is bounded (≤64KB) and digest-checked before its text is
+    stored; the manifest is the only source of metadata, so a package directory
+    edited after preparation fails here instead of entering review.
+    """
+    ref = content.package
+    if ref is None:
+        # ``no_material_facts`` is legal and has nothing to snapshot.
+        return
+    # Lock the package row before reading its files: GC marks the same row
+    # ``discarded`` under ``FOR UPDATE`` and deletes the directory after commit,
+    # so without this lock a registration could commit ``registered`` against
+    # files GC had already removed.
+    package = await session.get(sl.SuperLinkEvidencePackage, ref.package_id, with_for_update=True)
+    if package is None:
+        raise CollaborationError("package_not_found")
+    if package.space_id != message.space_id or package.source_run_id != message.source_run_id:
+        raise CollaborationError("package_owner_mismatch")
+    if package.state == "registered":
+        if package.message_id == message.id:
+            return
+        raise CollaborationError("package_not_current")
+    if package.state != "fixed":
+        raise CollaborationError("package_not_current")
+    if package.goal_version != message.goal_version:
+        # A package prepared under an older goal cannot back a newer message.
+        raise CollaborationError("package_not_current")
+    if package.version != ref.package_version:
+        raise CollaborationError("package_version_unsupported")
+    if package.digest != ref.package_digest:
+        raise CollaborationError("package_digest_mismatch")
+
+    manifest = package.manifest_json if isinstance(package.manifest_json, dict) else {}
+    items = manifest.get("items")
+    if not isinstance(items, list) or not items:
+        raise CollaborationError("package_corrupt")
+    expected_digest = sha256_bytes(
+        json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+    if expected_digest != package.digest:
+        raise CollaborationError("package_digest_mismatch")
+
+    rows: list[sl.SuperLinkEvidence] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise CollaborationError("package_corrupt")
+        item_key = item.get("item_key")
+        file_name = item.get("file")
+        if not isinstance(item_key, str) or not isinstance(file_name, str):
+            raise CollaborationError("package_corrupt")
+        data = _read_package_item(message.source_run_id, package.id, file_name, 64_000)
+        if len(data) > 64_000 or sha256_bytes(data) != item.get("sha256"):
+            raise CollaborationError("package_corrupt")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeError as exc:
+            raise CollaborationError("source_not_utf8") from exc
+        collected = item.get("collected_at")
+        collected_at = None
+        if isinstance(collected, str) and collected:
+            try:
+                collected_at = datetime.fromisoformat(collected.replace("Z", "+00:00"))
+            except ValueError:
+                collected_at = None
+        if content.declaration == "independent_verification" and item.get("material_type") not in {
+            "tool_receipt_fragment",
+            "original",
+        }:
+            # A synthesis cannot stand in for independent verification.
+            raise CollaborationError("evidence_declaration_invalid")
+        scope = item.get("verification_scope")
+        rows.append(
+            sl.SuperLinkEvidence(
+                message_id=message.id,
+                # A logical key, never a path: this column is not resolvable.
+                rel_path=f"package/{package.id}/{item_key}",
+                sha256=str(item.get("sha256")),
+                text=text,
+                item_key=item_key,
+                material_type=item.get("material_type"),
+                source_kind=item.get("source_kind"),
+                source_ref=item.get("source_ref"),
+                source_sha256=item.get("source_sha256"),
+                locator_json=item.get("locator"),
+                attests=",".join(item.get("attests") or []),
+                collected_at=collected_at,
+                source_time=_parse_source_time(item.get("source_time")),
+                source_time_unknown=bool(item.get("source_time_unknown")),
+                supports=item.get("supports"),
+                source_run_id=(
+                    uuid.UUID(str(item["source_run_id"])) if item.get("source_run_id") else None
+                ),
+                source_message_id=(
+                    uuid.UUID(str(item["source_message_id"]))
+                    if item.get("source_message_id")
+                    else None
+                ),
+                verification_status=item.get("verification_status"),
+                verification_scope_json=scope if isinstance(scope, list) else None,
+            )
+        )
+    session.add_all(rows)
+    package.state = "registered"
+    package.message_id = message.id
+    await session.flush()
 
 
 @asynccontextmanager

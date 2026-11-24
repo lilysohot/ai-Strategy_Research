@@ -55,6 +55,14 @@ new sessions, so ordinary sessions gain no collaboration records or dependencies
 The optional migration has its own version table, `super_link_alembic_version`;
 the legacy migration head and readiness metadata do not change.
 
+When `SERVER_SUPER_LINK_ENABLED=true`, startup and `/readyz` also verify the
+optional migration head and every expected collaboration table/column. PostgreSQL
+requires an explicit `super_link_alembic_version` stamp; a matching stamp cannot
+hide missing columns. Disabled deployments retain the legacy readiness behavior.
+This is a read-only gate, not a migration runner. Reconcile partially installed
+schemas in an isolated restore before upgrading; never stamp over missing
+structures. Constraint/type/default reconciliation remains a deployment check.
+
 After the legacy database is prepared, an operator can explicitly install the
 optional tables in the selected environment with:
 

@@ -305,3 +305,293 @@ async def test_recovery_stages_verified_copies_for_the_new_run(case):
     assert staged.is_file() and staged.read_bytes() == payload
     # The staged copy is read-only input, never a new output claim.
     assert not (artifacts.outputs_dir_for(new_run.hex) / "report.md").exists()
+
+
+async def _recovered_run(case):
+    """Publish, block, finalize, then schedule the one bounded recovery Run."""
+    sessions, uid, pair = case
+    mid, _, origin_run = await correction(case)
+    await runtime.prepare(origin_run, None)
+    await finish(sessions, origin_run)
+    assert await runtime.finalize(origin_run) is True
+    payload = b"archived report bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    folder = artifacts.outputs_dir_for(origin_run.hex)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "report.md").write_bytes(payload)
+    async with sessions.begin() as session:
+        session.add(store.Artifact(run_id=origin_run, rel_path="report.md", sha256=digest))
+    request = management.RecoveryRequest(
+        action="handoff_retry",
+        target_id=origin_run,
+        idempotency_key=uuid.uuid4(),
+        reason="register the revision from verified archived bytes",
+        expected_handoff_version=2,
+    )
+    result = await management.recover(uid, pair.space_id, request)
+    assert result["outcome"] == "recovery_scheduled"
+    return (
+        sessions,
+        uid,
+        pair,
+        mid,
+        origin_run,
+        uuid.UUID(result["run_id"]),
+        payload,
+        request,
+        result,
+    )
+
+
+async def _dispatch_count(sessions, run_id) -> int:
+    async with sessions() as session:
+        return await session.scalar(
+            select(func.count())
+            .select_from(store.RunDispatch)
+            .where(store.RunDispatch.run_id == run_id)
+        )
+
+
+async def test_handoff_recovery_replays_once_and_leaves_the_origin_untouched(case):
+    (
+        sessions,
+        uid,
+        pair,
+        _mid,
+        origin_run,
+        recovery_run,
+        payload,
+        request,
+        result,
+    ) = await _recovered_run(case)
+
+    async def snapshot():
+        async with sessions() as session:
+            return (
+                await session.scalar(select(func.count()).select_from(sl.SuperLinkMessage)),
+                await session.scalar(select(func.count()).select_from(sl.SuperLinkEvidence)),
+                await session.scalar(select(func.count()).select_from(store.Artifact)),
+                (await session.get(store.Run, origin_run)).status,
+            )
+
+    scheduled = await snapshot()
+    # Same idempotency key: the recorded outcome comes back, no second Run.
+    assert await management.recover(uid, pair.space_id, request) == result
+    # A fresh key for the same obligation is refused by the host, not repeated.
+    with pytest.raises(CollaborationError, match="handoff_recovery_exists"):
+        await management.recover(
+            uid, pair.space_id, request.model_copy(update={"idempotency_key": uuid.uuid4()})
+        )
+    # Neither replay added a message, an evidence row or an artifact.
+    assert await snapshot() == scheduled
+    # One outbox row for the recovery Run: a replay never dispatches twice.
+    assert await _dispatch_count(sessions, recovery_run) == 1
+    # Reuse copies: the origin keeps its bytes and its terminal state.
+    assert scheduled[3] == "completed"
+    assert (artifacts.outputs_dir_for(origin_run.hex) / "report.md").read_bytes() == payload
+
+
+async def test_recovery_run_registration_replays_without_a_second_message(case):
+    (
+        sessions,
+        _uid,
+        _pair,
+        mid,
+        origin_run,
+        recovery_run,
+        _payload,
+        _request,
+        _result,
+    ) = await _recovered_run(case)
+    await runtime.prepare(recovery_run, None)
+    contract = (await handoff.contract_from_worker(recovery_run, {}))["contract"]
+    assert contract["task_kind"] == "recovery"
+    assert contract["parent_run_id"] == str(origin_run)
+
+    args = {
+        "recipient_id": contract["recipient_id"],
+        "registration_key": str(uuid.uuid4()),
+        "content": {"body": "recovered delivery", "requests_execution": False},
+        "revises_message_id": str(mid),
+    }
+    first = await runtime.register_from_worker(recovery_run, args)
+    # A retry after a lost response reuses the same identity.
+    second = await runtime.register_from_worker(recovery_run, args)
+    assert second["message_id"] == first["message_id"]
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkMessage)
+                .where(sl.SuperLinkMessage.source_run_id == recovery_run)
+            )
+            == 1
+        )
+        # Registering reuses archived results; it never starts a business action.
+        assert await session.scalar(select(func.count()).select_from(sl.SuperLinkExecution)) == 0
+    assert await _dispatch_count(sessions, recovery_run) == 1
+
+
+@pytest.mark.parametrize(
+    ("contract", "content", "error"),
+    [
+        (
+            0,
+            {"schema_version": 3, "body": "x", "declaration": "no_material_facts"},
+            "contract_not_advertised",
+        ),
+        (
+            3,
+            {"schema_version": 1, "body": "x", "requests_execution": False},
+            "contract_required",
+        ),
+    ],
+)
+async def test_recovery_run_judges_registration_by_its_own_frozen_contract(
+    case, monkeypatch, contract, content, error
+):
+    """A recovery Run is an ordinary Run for capability purposes: no drift, no upgrade."""
+    from server.config import get_config
+
+    (
+        sessions,
+        _uid,
+        _pair,
+        mid,
+        _origin,
+        recovery_run,
+        _payload,
+        _request,
+        _result,
+    ) = await _recovered_run(case)
+    monkeypatch.setattr(get_config(), "super_link_evidence_contract", contract)
+    await runtime.prepare(recovery_run, None)
+    recipient = (await handoff.contract_from_worker(recovery_run, {}))["contract"]["recipient_id"]
+
+    with pytest.raises(CollaborationError, match=f"evidence_{error}"):
+        await runtime.register_from_worker(
+            recovery_run,
+            {
+                "recipient_id": recipient,
+                "registration_key": str(uuid.uuid4()),
+                "content": content,
+                "revises_message_id": str(mid),
+            },
+        )
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkMessage)
+                .where(sl.SuperLinkMessage.source_run_id == recovery_run)
+            )
+            == 0
+        )
+
+
+async def test_recovery_run_prepares_and_registers_v3_evidence(case, monkeypatch):
+    """Recovery input -> preparation -> v3 registration -> idempotent replay.
+
+    Preparation is not a business side effect, so a v3 recovery Run must be able
+    to pack its own archived bytes. Every host gate stays in force: the channel
+    refuses the operation unless the Run advertised v3, and the host still checks
+    permission, source kind, digest provenance and the attempt budget.
+    """
+    from server.config import get_config
+
+    (
+        sessions,
+        _uid,
+        _pair,
+        mid,
+        origin_run,
+        recovery_run,
+        payload,
+        _request,
+        _result,
+    ) = await _recovered_run(case)
+
+    # 1) Tool surface: both the whitelist and the observer must let it through.
+    assert "prepare_super_link_evidence" in RECOVERY_ALLOWED_TOOLS
+    assert recovery_allows("prepare_super_link_evidence")
+    c, _ = controller(
+        task_kind="recovery",
+        recovery_index=1,
+        parent_run_id=str(origin_run),
+        root_run_id=str(origin_run),
+    )
+    with scope_for(c):
+        observer = HandoffObserver(c)
+        ctx = turn_context(turn=1, max_turns=100)
+        await observer.on_before_llm(ctx)
+        assert await observer.on_tool_call(ctx, {"name": "prepare_super_link_evidence"}) is None
+
+    # 2) The Run freezes v3 at dispatch, then packs the staged archive copy.
+    monkeypatch.setattr(get_config(), "super_link_evidence_contract", 3)
+    await runtime.prepare(recovery_run, None)
+    contract = (await handoff.contract_from_worker(recovery_run, {}))["contract"]
+    staged = f"recovery/{hashlib.sha256(payload).hexdigest()[:16]}-report.md"
+    prepared = await runtime.prepare_from_worker(
+        recovery_run,
+        {
+            "package_key": str(uuid.uuid4()),
+            "declaration": "materials_support",
+            "selections": [
+                {
+                    "source_kind": "recovery",
+                    "ref": staged,
+                    "mode": "quote",
+                    "quote": payload.decode(),
+                    "material_type": "excerpt",
+                    "supports": "归档结论",
+                }
+            ],
+            "note": "",
+        },
+    )
+    assert prepared["ok"] is True
+
+    # 3) Register v3 against that package, then replay the same request.
+    args = {
+        "recipient_id": contract["recipient_id"],
+        "registration_key": str(uuid.uuid4()),
+        "content": {
+            "schema_version": 3,
+            "body": "恢复交付：复用本方归档报告。",
+            "declaration": "materials_support",
+            "package": {
+                "package_id": prepared["package_id"],
+                "package_version": prepared["package_version"],
+                "package_digest": prepared["package_digest"],
+            },
+        },
+        "revises_message_id": str(mid),
+    }
+    first = await runtime.register_from_worker(recovery_run, args)
+    second = await runtime.register_from_worker(recovery_run, args)
+    assert second["message_id"] == first["message_id"]
+
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkMessage)
+                .where(sl.SuperLinkMessage.source_run_id == recovery_run)
+            )
+            == 1
+        )
+        message = await session.get(sl.SuperLinkMessage, uuid.UUID(first["message_id"]))
+        assert message.content_json["schema_version"] == 3
+        assert message.evidence_declaration == "materials_support"
+        package = await session.get(sl.SuperLinkEvidencePackage, uuid.UUID(prepared["package_id"]))
+        assert package.source_run_id == recovery_run
+        # The replay neither re-packs nor re-charges the attempt budget.
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(sl.SuperLinkEvidencePackage)
+                .where(sl.SuperLinkEvidencePackage.source_run_id == recovery_run)
+            )
+            == 1
+        )
+        assert await session.scalar(select(func.count()).select_from(sl.SuperLinkExecution)) == 0

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -26,6 +26,27 @@ const sessions = useSessionsStore()
 
 const creating = ref(false)
 const filter = ref('')
+const listElement = ref<HTMLElement | null>(null)
+
+async function loadMore(): Promise<void> {
+  try {
+    await sessions.loadMoreSessions()
+  } catch {
+    // Keep existing rows visible; the list footer offers an explicit retry.
+  }
+}
+
+function onListScroll(): void {
+  const el = listElement.value
+  // Local filtering can shrink the list to nothing. Do not automatically
+  // download the entire history just because the filtered list is short.
+  if (!el || filter.value.trim() || sessions.moreSessionsError
+    || sessions.loadingList || sessions.loadingMoreSessions || !sessions.hasMoreSessions) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 160) void loadMore()
+}
+
+watch([listElement, () => sessions.list.length, () => sessions.loadingList, filter],
+  onListScroll, { flush: 'post' })
 
 const visibleSessions = computed(() => {
   const q = filter.value.trim().toLowerCase()
@@ -179,12 +200,13 @@ onMounted(async () => {
       <span class="rail-counts">
         <span v-if="sessions.unreadCount" class="unread-count" role="status" aria-live="polite"
           data-testid="unread-count">{{ sessions.unreadCount }} 个未读</span>
-        <span>{{ visibleSessions.length }}</span>
+        <span>{{ visibleSessions.length }}<template v-if="sessions.hasMoreSessions"> / {{ sessions.totalSessions }}</template></span>
       </span>
     </div>
 
-    <div v-if="sessions.loadingList" class="rail-loading">加载中...</div>
-    <nav v-else class="research-list" aria-label="研究列表">
+    <div v-if="sessions.loadingList && !sessions.list.length" class="rail-loading">加载中...</div>
+    <nav v-else ref="listElement" class="research-list" aria-label="研究列表"
+      :aria-busy="sessions.loadingMoreSessions" @scroll.passive="onListScroll">
       <button
         v-for="s in visibleSessions"
         :key="s.id"
@@ -217,6 +239,14 @@ onMounted(async () => {
       <div v-if="!visibleSessions.length" class="rail-empty">
         {{ filter ? '没有匹配的已加载研究' : '还没有研究' }}
       </div>
+      <div v-if="sessions.hasMoreSessions" class="rail-pagination">
+        <p v-if="sessions.moreSessionsError" role="alert">{{ sessions.moreSessionsError }}</p>
+        <el-button text size="small" :loading="sessions.loadingMoreSessions"
+          :disabled="sessions.loadingList" data-testid="load-more-sessions" @click="loadMore">
+          {{ sessions.loadingMoreSessions ? '加载中...' : sessions.moreSessionsError ? '加载失败，点击重试' : '加载更多研究' }}
+        </el-button>
+      </div>
+      <div v-else-if="sessions.list.length" class="rail-pagination">已加载全部研究</div>
     </nav>
 
     <footer class="rail-account">
@@ -435,9 +465,20 @@ onMounted(async () => {
 }
 
 .rail-empty,
-.rail-loading {
+.rail-loading,
+.rail-pagination {
   padding: 24px 12px;
   text-align: center;
+}
+
+.rail-pagination {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 12px;
+}
+
+.rail-pagination p {
+  margin: 0 0 6px;
 }
 
 .rail-account {

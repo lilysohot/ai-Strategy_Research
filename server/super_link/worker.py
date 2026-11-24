@@ -426,8 +426,7 @@ async def admit_reviewed() -> None:
                         message.space_id,
                         type="sl.admission.changed",
                         change_key=(
-                            f"admission:{message_id}:{row.admission_attempts}:"
-                            f"{error or 'accepted'}"
+                            f"admission:{message_id}:{row.admission_attempts}:{error or 'accepted'}"
                         ),
                         data={
                             "message_id": str(message_id),
@@ -555,6 +554,7 @@ async def _periodic(operation: Callable[[], Awaitable[object]]) -> None:
 
 async def coordination_loop(orch: Orchestrator) -> None:
     from server.super_link.controls import reconcile_stops
+    from server.super_link.gc import run_cleanup_lane
 
     cfg = get_config()
     async with Redis.from_url(
@@ -572,5 +572,6 @@ async def coordination_loop(orch: Orchestrator) -> None:
                 review_received,
                 admit_reviewed,
                 dispatch_feedback,
+                run_cleanup_lane,
             ):
                 tasks.create_task(_periodic(operation))

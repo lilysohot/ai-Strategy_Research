@@ -75,25 +75,64 @@ def _store(kind: str, value: Any) -> str:
     return ref
 
 
-def _load(ref: str, kind: str) -> Any:
+def parse_receipt(
+    ref: str,
+    raw: bytes,
+    *,
+    kind: str,
+    expected_target: str | None = None,
+) -> Any:
+    """Verify one already-read receipt; shared by the file and host paths."""
+    target = (
+        expected_target
+        if expected_target is not None
+        else os.environ.get("CORPUS_TARGET_DB", "")
+    )
     match = _REF.fullmatch(ref) if isinstance(ref, str) else None
     if not match or match[1] != kind:
         raise ToolReferenceError("invalid_tool_reference")
+    if len(raw) > _MAX_BYTES or hashlib.sha256(raw).hexdigest()[:32] != match[2]:
+        raise ToolReferenceError("tool_receipt_integrity_error")
     try:
-        with (_root() / (match[2] + ".json")).open("rb") as stream:
-            raw = stream.read(_MAX_BYTES + 1)
-        if len(raw) > _MAX_BYTES or hashlib.sha256(raw).hexdigest()[:32] != match[2]:
-            raise ToolReferenceError("tool_receipt_integrity_error")
         record = json.loads(raw)
         if (
             record["version"] != 1
             or record["kind"] != kind
-            or record["target"] != os.environ.get("CORPUS_TARGET_DB", "")
+            or record["target"] != target
         ):
             raise ToolReferenceError("tool_receipt_binding_mismatch")
         return record["value"]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise ToolReferenceError("tool_receipt_unavailable_or_invalid；请重新取回原文") from exc
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ToolReferenceError(
+            "tool_receipt_unavailable_or_invalid；请重新取回原文"
+        ) from exc
+
+
+def _load(
+    ref: str,
+    kind: str,
+    *,
+    root: Path | None = None,
+    expected_target: str | None = None,
+) -> Any:
+    """Read one receipt from *root* (a Run-scoped directory when the host asks).
+
+    The host resolves receipts for a Run whose worker wrote them under that
+    Run's own directory, so an explicit root must win over the process-global
+    environment. ``expected_target`` pins the corpus target the worker recorded.
+    """
+    match = _REF.fullmatch(ref) if isinstance(ref, str) else None
+    if not match or match[1] != kind:
+        raise ToolReferenceError("invalid_tool_reference")
+    base = Path(root) if root is not None else _root()
+    try:
+        with (base / (match[2] + ".json")).open("rb") as stream:
+            raw = stream.read(_MAX_BYTES + 1)
+    except OSError as exc:
+        raise ToolReferenceError(
+            "tool_receipt_unavailable_or_invalid；请重新取回原文"
+        ) from exc
+    return parse_receipt(ref, raw, kind=kind, expected_target=expected_target)
 
 
 def _evidence(doc_id: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -152,13 +191,21 @@ def resolve_cursor_reference(cursor: str) -> str:
         raise CursorError(str(exc)) from exc
 
 
-def resolve_evidence_reference(ref: str) -> dict[str, Any]:
+def resolve_evidence_reference(
+    ref: str,
+    *,
+    root: Path | None = None,
+    search_root: Path | None = None,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
     """Materialize one selected excerpt, without accepting model-authored text."""
     if isinstance(ref, str) and ref.startswith("eref:"):
         from plugins.corpus.search_refs import resolve_evidence_selection
 
-        return resolve_evidence_selection(ref)
-    value = _load(ref, "ce")
+        return resolve_evidence_selection(
+            ref, root=search_root, expected_target=expected_target
+        )
+    value = _load(ref, "ce", root=root, expected_target=expected_target)
     if not isinstance(value, dict):
         raise ToolReferenceError("invalid_evidence_receipt")
     return value

@@ -49,6 +49,7 @@ from plugins.tools.super_link import (
     register_super_link_delivery,
     resolve_super_link_handoff,
 )
+from plugins.tools.super_link_prepare import prepare_super_link_evidence
 from plugins.tools.task_board import add_task, finish_planning, update_task
 from plugins.tools.view_image import view_image
 from plugins.tools.watch_targets import get_watch_targets, submit_watch_intents
@@ -62,6 +63,7 @@ _BUILTIN_TOOLS: list[Tool] = [
     register_super_link_delivery,
     resolve_super_link_handoff,
     read_super_link_inbox,
+    prepare_super_link_evidence,
     get_watch_targets,
     submit_watch_intents,
     web_search,

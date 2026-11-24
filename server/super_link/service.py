@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -22,6 +23,7 @@ from server.super_link.contracts import (
     CollaborationError,
     DeliveryContent,
     EvidenceDelivery,
+    PackageDelivery,
     Pair,
     SenderBinding,
     content_digest,
@@ -125,13 +127,24 @@ async def _bound_run(
     return sender, run
 
 
+def _check_package_declaration(content: Any) -> None:
+    """Declaration and package must agree; never silently degrade either way."""
+    if not isinstance(content, PackageDelivery):
+        return
+    if (
+        content.declaration in {"materials_support", "independent_verification"}
+        and content.package is None
+    ):
+        raise CollaborationError("evidence_package_required")
+
+
 async def register(
     session: AsyncSession,
     *,
     binding: SenderBinding,
     recipient_id: uuid.UUID,
     registration_key: uuid.UUID,
-    content: DeliveryContent | EvidenceDelivery,
+    content: DeliveryContent | EvidenceDelivery | PackageDelivery,
     in_reply_to: uuid.UUID | None = None,
     revises_message_id: uuid.UUID | None = None,
 ) -> sl.SuperLinkMessage:
@@ -213,6 +226,7 @@ async def register(
                 await _stage_registered(session, prior, sender=sender, run=run)
                 return prior
             raise CollaborationError("delivery_already_registered")
+    _check_package_declaration(content)
     message = sl.SuperLinkMessage(
         id=message_id,
         space_id=space.id,
@@ -224,8 +238,11 @@ async def register(
         in_reply_to=in_reply_to,
         revises_message_id=revises_message_id,
         goal_version=space.goal_version,
-        content_json=content.model_dump(),
+        content_json=content.model_dump(mode="json"),
         content_sha256=digest,
+        evidence_declaration=(
+            content.declaration if isinstance(content, PackageDelivery) else None
+        ),
     )
     session.add(message)
     await session.flush()
@@ -239,6 +256,12 @@ async def register(
             # publication step retries when no evidence rows exist yet.
             if str(exc) != "evidence_not_archived":
                 raise
+    elif isinstance(content, PackageDelivery) and content.package is not None:
+        # v3 snapshots never defer: the package was fixed before registration,
+        # so a missing or mismatched item is a hard failure here.
+        from server.super_link.runtime import snapshot_package_evidence
+
+        await snapshot_package_evidence(session, message, content)
     await _stage_registered(session, message, sender=sender, run=run)
     return message
 
@@ -337,6 +360,45 @@ async def publish(
         )
         if snapshotted is None:
             await snapshot_evidence(session, message, content)
+    elif isinstance(content, PackageDelivery) and content.package is None:
+        if content.declaration != "no_material_facts":
+            raise CollaborationError("evidence_package_required")
+        # Nothing to verify: the declaration is the whole claim, and the body
+        # must not imply evidence it does not carry.
+        claimed = await session.scalar(
+            select(sl.SuperLinkEvidence.message_id)
+            .where(sl.SuperLinkEvidence.message_id == message.id)
+            .limit(1)
+        )
+        if claimed is not None:
+            raise CollaborationError("evidence_declaration_invalid")
+
+    elif isinstance(content, PackageDelivery):
+        # The package was fixed at prepare time; publication never re-reads it.
+        # Rows were written with the message, so a gap here is corruption.
+        ref = content.package
+        if ref is None:  # pragma: no cover - narrowed by the branch above
+            raise CollaborationError("evidence_package_required")
+        package = await session.get(sl.SuperLinkEvidencePackage, ref.package_id)
+        if package is None or package.digest != ref.package_digest:
+            raise CollaborationError("package_digest_mismatch")
+        rows = list(
+            await session.scalars(
+                select(sl.SuperLinkEvidence).where(sl.SuperLinkEvidence.message_id == message.id)
+            )
+        )
+        expected = {
+            f"package/{package.id}/{item['item_key']}": item["sha256"]
+            for item in (package.manifest_json or {}).get("items", [])
+            if isinstance(item, dict)
+        }
+        if not rows:
+            raise CollaborationError("evidence_snapshot_missing")
+        if {row.rel_path: row.sha256 for row in rows} != expected:
+            raise CollaborationError("evidence_digest_mismatch")
+        for row in rows:
+            if hashlib.sha256(row.text.encode()).hexdigest() != row.sha256:
+                raise CollaborationError("evidence_digest_mismatch")
     message.state = "published"
     message.published_at = datetime.now(UTC)
     message.continuity_sha256 = source.native_sha256

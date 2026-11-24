@@ -95,6 +95,13 @@ class SuperLinkMessage(Base):
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="registered")
     continuity_sha256: Mapped[str | None] = mapped_column(String(64))
+    # v3: the usage declaration travels with the message so review/admission can
+    # read it without re-parsing content, and revisions are chain-addressable.
+    evidence_declaration: Mapped[str | None] = mapped_column(String(32))
+    correction_root_id: Mapped[uuid.UUID | None] = mapped_column()
+    revision_index: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -176,10 +183,156 @@ class SuperLinkFinalization(Base):
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     recovery_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     recovery_limit: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
+    # Frozen at dispatch: registration must judge the Run by what it advertised,
+    # never by a setting that may have changed since.
+    evidence_version: Mapped[int | None] = mapped_column(Integer)
     process_identity: Mapped[dict | None] = mapped_column(JSON)
     __table_args__ = (
         CheckConstraint(
             "state IN ('executing', 'pending', 'ready', 'failed')", name="ck_sl_finalize"
+        ),
+    )
+
+
+class SuperLinkEvidencePackage(Base):
+    """One host-prepared, immutable evidence package (delivery contract v3).
+
+    ``request_digest`` answers "same request under this key?" and is the only
+    idempotency comparison; ``digest`` protects the bytes. They are never
+    interchangeable (contracts §7.9).
+    """
+
+    __tablename__ = "super_link_evidence_packages"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("super_link_spaces.id"), nullable=False)
+    source_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(store.Run.__table__.c.id), nullable=False
+    )
+    participant_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    goal_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    package_key: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    item_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    declaration: Mapped[str] = mapped_column(String(32), nullable=False)
+    note: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
+    manifest_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="fixed", server_default="fixed"
+    )
+    message_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("super_link_messages.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("source_run_id", "package_key", name="uq_sl_evidence_package_key"),
+        ForeignKeyConstraint(
+            ["participant_id", "space_id"],
+            ["super_link_participants.id", "super_link_participants.space_id"],
+        ),
+        Index("ix_sl_evidence_packages_space", "space_id", "created_at"),
+        Index("ix_sl_evidence_packages_message", "message_id"),
+        CheckConstraint("version >= 1", name="ck_sl_evidence_package_version"),
+        CheckConstraint(
+            "state IN ('fixed', 'registered', 'discarded')",
+            name="ck_sl_evidence_package_state",
+        ),
+        CheckConstraint(
+            "declaration IN ('materials_support', 'independent_verification', "
+            "'no_material_facts')",
+            name="ck_sl_evidence_package_declaration",
+        ),
+    )
+
+
+class SuperLinkPrepareBudget(Base):
+    """The single locked row that bounds prepare *attempts* per Run.
+
+    Attempts (not packages) are the budget: a failed read must still cost, or a
+    broken selector retries forever. The row lock is the concurrency fence;
+    "insert then count" cannot enforce a ceiling.
+    """
+
+    __tablename__ = "super_link_evidence_prepare_budget"
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(store.Run.__table__.c.id), primary_key=True
+    )
+    used_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("used_attempts >= 0", name="ck_sl_prepare_budget_nonnegative"),
+    )
+
+
+class SuperLinkPrepareAttempt(Base):
+    """One prepare attempt; ``started`` rows are reserved-but-unknown.
+
+    A crash after reservation leaves the row open and the credit consumed: the
+    budget counts tries, so no later retry may refund it.
+    """
+
+    __tablename__ = "super_link_evidence_prepare_attempts"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    source_run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(store.Run.__table__.c.id), nullable=False
+    )
+    package_key: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    request_digest: Mapped[str | None] = mapped_column(String(64))
+    declaration: Mapped[str | None] = mapped_column(String(32))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False, default="started")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+    __table_args__ = (
+        UniqueConstraint("source_run_id", "id", name="uq_sl_prepare_attempt_run_id"),
+        Index("ix_sl_prepare_attempts_run_started", "source_run_id", "started_at"),
+        Index("ix_sl_prepare_attempts_run_key", "source_run_id", "package_key"),
+        CheckConstraint(
+            "outcome IN ('started', 'ok', 'rejected', 'failed', 'timeout', 'replayed')",
+            name="ck_sl_prepare_attempt_outcome",
+        ),
+    )
+
+
+class SuperLinkCorrectionChain(Base):
+    """Chain-level revision budget and one-off human recovery credit.
+
+    ``correction_credits`` is granted (max 1) only by an explicit human recovery
+    action and consumed exactly once when ``dispatch_feedback`` enqueues a Run.
+    """
+
+    __tablename__ = "super_link_correction_chains"
+    space_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("super_link_spaces.id"), primary_key=True
+    )
+    root_message_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("super_link_messages.id"), primary_key=True
+    )
+    revisions: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    no_progress_streak: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_issue_digest: Mapped[str | None] = mapped_column(String(64))
+    correction_credits: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    halted_reason: Mapped[str | None] = mapped_column(String(32))
+    halted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("correction_credits >= 0", name="ck_sl_correction_credits"),
+        CheckConstraint(
+            "halted_reason IS NULL OR halted_reason IN ('no_progress', 'limit')",
+            name="ck_sl_correction_halted_reason",
         ),
     )
 
@@ -207,6 +360,12 @@ class SuperLinkReview(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     failure_kind: Mapped[str | None] = mapped_column(String(24))
+    # v3 audit of what the inspector actually saw and when the host said it was.
+    issues_json: Mapped[list | None] = mapped_column(JSON)
+    evidence_digest: Mapped[str | None] = mapped_column(String(64))
+    host_clock_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (
         CheckConstraint(
@@ -235,6 +394,37 @@ class SuperLinkEvidence(Base):
     rel_path: Mapped[str] = mapped_column(String(500), primary_key=True)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
+    # v3 metadata columns. NULL on historical rows and never back-filled: an
+    # unlabelled row projects as "unattested", not as "host-verified".
+    item_key: Mapped[str | None] = mapped_column(String(64))
+    material_type: Mapped[str | None] = mapped_column(String(24))
+    source_kind: Mapped[str | None] = mapped_column(String(24))
+    source_ref: Mapped[str | None] = mapped_column(String(500))
+    source_sha256: Mapped[str | None] = mapped_column(String(64))
+    locator_json: Mapped[dict | None] = mapped_column(JSON)
+    attests: Mapped[str | None] = mapped_column(String(64))
+    collected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_time_unknown: Mapped[bool | None] = mapped_column(Boolean)
+    supports: Mapped[str | None] = mapped_column(String(300))
+    # An inbox item's ref is empty; this id is the only way back to the delivery.
+    source_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey(store.Run.__table__.c.id))
+    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("super_link_messages.id")
+    )
+    verification_status: Mapped[str | None] = mapped_column(String(32))
+    # Structured historical check records kept in order; never a flattened string.
+    verification_scope_json: Mapped[list | None] = mapped_column(JSON)
+
+    __table_args__ = (
+        Index("ix_sl_evidence_source_message", "source_message_id"),
+        CheckConstraint(
+            "verification_status IS NULL OR verification_status IN "
+            "('not_assessed', 'partial', 'passed_for_declared_checks', "
+            "'failed_for_declared_checks', 'scope_unavailable')",
+            name="ck_sl_evidence_verification_status",
+        ),
+    )
 
 
 class SuperLinkInboxAccess(Base):

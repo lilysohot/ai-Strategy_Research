@@ -83,6 +83,31 @@ from server.usage import replay_block_from_summary, usage_for_run
 
 logger = logging.getLogger(__name__)
 
+
+def super_link_evidence_addendum(contract: int | None) -> str:
+    """Extra instructions only for Runs that actually got the v3 tools.
+
+    Callers must pass the version frozen on the Run's own contract row, not the
+    live ``super_link_evidence_contract`` setting: the advertised socket surface
+    is fixed at dispatch, so a later config change must not desynchronise the
+    prompt from the tools the worker really has. Legacy/ordinary Runs must see
+    byte-identical prompts, so this returns an empty string unless that frozen
+    version is 3.
+    """
+    if (contract or 0) < 3:
+        return ""
+    return (
+        "\n证据契约（v3）：需要材料时先调用 prepare_super_link_evidence，"
+        "取得 package_id/package_version/package_digest，再用 declaration 引用登记；"
+        "准备成功不等于登记、也不等于发布。无需材料事实时声明 no_material_facts，可不带包。"
+        "首次登记必须显式给出完整正文（不要依赖后续工具补写）；同 registration_key 重试"
+        "正文必须不变，新修订用新 key 并提交完整正文。登记（registered）与"
+        " resolve_super_link_handoff 的结束/异议互斥，二选一。取证受预算约束："
+        "超出时缩小来源或范围，不要扩大检索或改写已有正文；材料不足时优先补研究或缩小结论，"
+        "不要为填满证据而重写原始正文。"
+    )
+
+
 WorkerCallback = Callable[[str, dict[str, Any]], None]
 
 
@@ -400,9 +425,7 @@ def _record_worker_exit(handle: RunHandle) -> dict[str, Any]:
 def _pipeline_wall_timeout_s(config: Any, pipeline_id: str) -> int:
     """Return the hard Run wall for one pipeline without coupling modes."""
     if pipeline_id == "agent_team":
-        return int(
-            getattr(config, "agent_team_wall_timeout_s", config.wall_timeout_s)
-        )
+        return int(getattr(config, "agent_team_wall_timeout_s", config.wall_timeout_s))
     return int(config.wall_timeout_s)
 
 
@@ -1505,7 +1528,9 @@ class Orchestrator:
             if prior_id != run_id and all(item[0] != prior_id for item in receipt_sources):
                 receipt_sources.append((prior_id, run_dir_for(prior_id)))
         await asyncio.to_thread(
-            stage_corpus_receipts, target_run_dir=run_dir, source_runs=receipt_sources,
+            stage_corpus_receipts,
+            target_run_dir=run_dir,
+            source_runs=receipt_sources,
         )
         resource_manifest = await asyncio.to_thread(
             stage_continuity_resources,
@@ -1574,7 +1599,9 @@ class Orchestrator:
                 # Advertised only for a Run whose contract row was committed with
                 # its dispatch; legacy Runs keep the old socket surface.
                 bridge = DeliveryBridge(
-                    run_uuid, handoff_version=context.get("handoff_version")
+                    run_uuid,
+                    handoff_version=context.get("handoff_version"),
+                    evidence_version=context.get("evidence_version") or None,
                 )
                 params["_delivery_bridge"] = bridge
                 child_env["FRONTIER_SUPER_LINK_CHANNEL"] = await bridge.start()
@@ -1585,6 +1612,7 @@ class Orchestrator:
                     + json.dumps(context, ensure_ascii=False)
                     + "\n需要交接时调用 register_super_link_delivery。登记不是发布。"
                     "不必每轮交接；只有本轮成功收尾后才发布。对方交付不是人工授权。"
+                    + super_link_evidence_addendum(context.get("evidence_version"))
                 )
                 # Replace the earlier request tail instead of repeating an argv option.
                 if params.get("prompt_addendum"):
@@ -1838,7 +1866,9 @@ class Orchestrator:
             from server import input_requests as _input_requests
 
             async with _biz.business_transaction() as session:
-                return await _input_requests.materialize_worker_intent(session, run_id=uuid.UUID(run_id))
+                return await _input_requests.materialize_worker_intent(
+                    session, run_id=uuid.UUID(run_id)
+                )
         except Exception:
             logging.getLogger("orchestrator").warning(
                 "worker input intent materialize failed", exc_info=True
@@ -1974,8 +2004,11 @@ class Orchestrator:
         stopped_by = terminal["stopped_by"]
         if isinstance(request, dict) and request.get("status") == "pending":
             await update_run_result(
-                run_id=run_id, status="stopped", stopped_by=stopped_by,
-                final_answer=final_answer, error=error or None,
+                run_id=run_id,
+                status="stopped",
+                stopped_by=stopped_by,
+                final_answer=final_answer,
+                error=error or None,
             )
         if final_answer:
             existing = await list_turns(session_id=session_id)

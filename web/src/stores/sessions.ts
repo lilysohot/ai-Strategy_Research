@@ -83,6 +83,10 @@ export const useSessionsStore = defineStore('sessions', () => {
   const activeId = ref<string | null>(null)
   const activeTurns = ref<Turn[]>([])
   const loadingList = ref(false)
+  const loadingMoreSessions = ref(false)
+  const hasMoreSessions = ref(false)
+  const totalSessions = ref(0)
+  const moreSessionsError = ref<string | null>(null)
   const loadingTurns = ref(false)
   /** Whether older turns exist beyond what ``activeTurns`` currently holds. */
   const hasMoreTurns = ref(false)
@@ -96,33 +100,89 @@ export const useSessionsStore = defineStore('sessions', () => {
   )
   const unreadCount = computed(() => list.value.filter((row) => isUnread(row.id)).length)
   let listRequest: Promise<void> | null = null
+  let listGeneration = 0
+  let listRevision = 0
+  // Count server rows consumed, not deduplicated rows displayed.
+  let nextSessionOffset = 0
 
   function loadList(silent = false): Promise<void> {
-    if (listRequest) return listRequest
-    listRequest = fetchList(silent).finally(() => { listRequest = null })
-    return listRequest
+    return requestList(false, silent)
   }
 
-  async function fetchList(silent: boolean): Promise<void> {
-    if (!silent) {
+  async function loadMoreSessions(): Promise<void> {
+    const generation = listGeneration
+    // A scroll during background refresh still needs the next page once that
+    // refresh establishes the new offset. Concurrent scrolls share that page.
+    if (listRequest && !loadingMoreSessions.value) await listRequest
+    if (generation !== listGeneration || !hasMoreSessions.value) return
+    return requestList(true, false)
+  }
+
+  function requestList(append: boolean, silent: boolean): Promise<void> {
+    // Polling and pagination share a lock so an older refresh cannot truncate
+    // a newly appended page, and repeated scroll events cannot request it twice.
+    if (listRequest) return listRequest
+    const request = fetchList(append, silent).finally(() => {
+      if (listRequest === request) listRequest = null
+    })
+    listRequest = request
+    return request
+  }
+
+  async function fetchList(append: boolean, silent: boolean): Promise<void> {
+    if (append) {
+      loadingMoreSessions.value = true
+      moreSessionsError.value = null
+    } else if (!silent) {
       loadingList.value = true
       error.value = null
+      moreSessionsError.value = null
     }
     const userId = auth.user?.id
+    const generation = listGeneration
+    const isCurrent = () => generation === listGeneration && auth.user?.id === userId
     try {
-      const res = await sessionsApi.list({ limit: SESSION_PAGE_SIZE })
-      if (auth.user?.id !== userId) return
-      initializeReadState(res.sessions)
-      list.value = res.sessions.sort((a, b) => {
-        const at = b.updated_at ?? b.created_at ?? ''
-        const bt = a.updated_at ?? a.created_at ?? ''
-        return at.localeCompare(bt)
-      })
+      // Refresh the loaded window in bounded pages (the API caps limit at 200).
+      // Commit once so polling does not flash or temporarily remove old rows.
+      while (isCurrent()) {
+        const revision = listRevision
+        const target = Math.max(SESSION_PAGE_SIZE, nextSessionOffset)
+        let offset = append ? nextSessionOffset : 0
+        const rows: Session[] = []
+        let total = 0
+        let hasMore = false
+        do {
+          const res = await sessionsApi.list({ limit: SESSION_PAGE_SIZE, offset })
+          if (!isCurrent()) return
+          rows.push(...res.sessions)
+          offset += res.sessions.length
+          total = res.total
+          hasMore = res.has_more && res.sessions.length > 0
+          if (revision !== listRevision) break
+        } while (!append && hasMore && offset < target)
+        // Creating/deleting during a request shifts offset pagination. Retry
+        // against the new boundary instead of reviving or skipping a row.
+        if (revision !== listRevision) continue
+        initializeReadState(rows)
+        const merged = new Map((append ? list.value : []).map(row => [row.id, row]))
+        for (const row of rows) merged.set(row.id, row)
+        list.value = [...merged.values()].sort((a, b) =>
+          (b.updated_at ?? b.created_at ?? '').localeCompare(a.updated_at ?? a.created_at ?? ''))
+        nextSessionOffset = offset
+        totalSessions.value = total
+        hasMoreSessions.value = hasMore
+        return
+      }
     } catch (err) {
-      if (!silent) error.value = err instanceof ApiError ? err.message : '加载会话列表失败'
+      if (!isCurrent()) return
+      if (append) moreSessionsError.value = err instanceof ApiError ? err.message : '加载更多研究失败'
+      else if (!silent) error.value = err instanceof ApiError ? err.message : '加载会话列表失败'
       throw err
     } finally {
-      loadingList.value = false
+      if (isCurrent()) {
+        loadingList.value = false
+        loadingMoreSessions.value = false
+      }
     }
   }
 
@@ -215,6 +275,9 @@ export const useSessionsStore = defineStore('sessions', () => {
    */
   async function create(title?: string, firstMessage?: string): Promise<Session> {
     const created = await sessionsApi.create(title, firstMessage)
+    listRevision += 1
+    nextSessionOffset += 1
+    totalSessions.value += 1
     initializeReadState([created])
     list.value = [created, ...list.value]
     activeId.value = created.id
@@ -242,6 +305,11 @@ export const useSessionsStore = defineStore('sessions', () => {
       // user's point of view, so don't surface it.
       if (!(err instanceof ApiError && err.status === 404)) throw err
     }
+    listRevision += 1
+    if (list.value.some(s => s.id === id)) {
+      nextSessionOffset = Math.max(0, nextSessionOffset - 1)
+      totalSessions.value = Math.max(0, totalSessions.value - 1)
+    }
     list.value = list.value.filter((s) => s.id !== id)
     delete readThrough.value[id]
     saveReadState()
@@ -253,6 +321,14 @@ export const useSessionsStore = defineStore('sessions', () => {
   }
 
   function reset(): void {
+    listGeneration += 1
+    listRequest = null
+    nextSessionOffset = 0
+    loadingList.value = false
+    loadingMoreSessions.value = false
+    hasMoreSessions.value = false
+    totalSessions.value = 0
+    moreSessionsError.value = null
     list.value = []
     activeId.value = null
     activeTurns.value = []
@@ -261,12 +337,18 @@ export const useSessionsStore = defineStore('sessions', () => {
     error.value = null
   }
 
+  watch(() => auth.user?.id, reset)
+
   return {
     list,
     activeId,
     activeSession,
     activeTurns,
     loadingList,
+    loadingMoreSessions,
+    hasMoreSessions,
+    totalSessions,
+    moreSessionsError,
     loadingTurns,
     hasMoreTurns,
     loadingOlder,
@@ -277,6 +359,7 @@ export const useSessionsStore = defineStore('sessions', () => {
     readStorageKey,
     restoreReadState,
     loadList,
+    loadMoreSessions,
     refreshMetadata,
     select,
     loadTurns,

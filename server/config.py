@@ -75,6 +75,8 @@ class ServerConfig(BaseSettings):
     worker_pool_size: int = 2
     # Optional Super-link runtime. Its schema is migrated separately.
     super_link_enabled: bool = False
+    # Delivery evidence contract: 0 disables v3 (packages, prepare tool), 3 enables.
+    super_link_evidence_contract: int = Field(default=0, ge=0, le=3)
     super_link_max_automatic_runs: int = Field(default=20, ge=1, le=1000)
     super_link_redis_url: str = "redis://127.0.0.1:6379/0"
     super_link_namespace: str = "super-link:v1"
