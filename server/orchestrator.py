@@ -1408,6 +1408,10 @@ class Orchestrator:
         # database credentials or access to another user's ledger.
         user_id = params.get("user_id")
         run_uuid = uuid.UUID(run_id)
+        if not self._cfg.super_link_enabled:
+            from server.dispatch_outbox import assert_collaboration_launch_enabled
+
+            await assert_collaboration_launch_enabled(run_uuid)
         run_dir = run_dir_for(run_id)
         context = None
         if user_id is not None:

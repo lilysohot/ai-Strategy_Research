@@ -15,8 +15,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from server import store
+from server.super_link import events, service, transport
 from server.super_link import models as sl
-from server.super_link import service, transport
 from server.super_link.contracts import DeliveryContent
 from tests.test_super_link import make_run, published, registered, seed_pair
 
@@ -369,6 +369,7 @@ async def test_fifo_concurrent_claims_select_only_oldest(case, monkeypatch):
                 session_key=str(row.session_id),
                 prompt="queued task",
             )
+        await events.seal_changes(session)
 
     async def claim():
         async with sessions.begin() as session:
@@ -427,6 +428,7 @@ async def test_concurrent_correction_and_budget_recovery_are_exactly_once(case, 
     mid = await published(sessions, binding, pair.single_id)
     async with sessions.begin() as session:
         await service.receive(session, mid)
+        await events.seal_changes(session)
 
     async def inspector(envelope):
         return coordination.Inspection(verdict="block", explanation="Evidence missing")

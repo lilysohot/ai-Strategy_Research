@@ -191,6 +191,47 @@ async def _role(session: AsyncSession, participant_id: uuid.UUID) -> str:
     return participant.role
 
 
+async def _authorize(
+    session: AsyncSession,
+    row: sl.SuperLinkHandoff,
+    *,
+    lock: bool = False,
+) -> tuple[sl.SuperLinkSpace, store.Run]:
+    """Owner, live research session and Run/member binding, for reads and writes.
+
+    A revoked owner, a soft-deleted participant session or a Run bound to another
+    session must not read the contract and must not certify an outcome. Callers
+    that write pass ``lock=True`` so the space and Run rows are held in the same
+    transaction; a refused call therefore writes no state and stages no event.
+    """
+    if lock:
+        space = await session.get(sl.SuperLinkSpace, row.space_id, with_for_update=True)
+        run = await session.get(store.Run, row.run_id, with_for_update=True)
+        # The initial lookup can precede a competing transaction's commit.
+        # Refresh under the established space -> Run -> handoff lock order;
+        # the identity map must not certify a decision from a stale outcome.
+        await session.refresh(row, with_for_update=True)
+    else:
+        space = await session.get(sl.SuperLinkSpace, row.space_id)
+        run = await session.get(store.Run, row.run_id)
+    member = await session.get(sl.SuperLinkParticipant, row.participant_id)
+    owner = await session.get(store.User, space.user_id) if space is not None else None
+    research = await session.get(store.Session, run.session_id) if run is not None else None
+    if (
+        space is None
+        or run is None
+        or member is None
+        or owner is None
+        or research is None
+        or owner.status != "active"
+        or research.deleted_at is not None
+        or member.space_id != row.space_id
+        or member.session_id != run.session_id
+    ):
+        raise CollaborationError("handoff_not_authorized")
+    return space, run
+
+
 def contract_of(row: sl.SuperLinkHandoff, role: str) -> dict[str, Any]:
     return {
         "contract_version": row.contract_version,
@@ -250,12 +291,17 @@ async def status_of(session: AsyncSession, row: sl.SuperLinkHandoff) -> dict[str
 
 
 async def snapshot(session: AsyncSession, run_id: uuid.UUID) -> dict[str, Any]:
-    """Authenticated host answer for ``handoff_contract``/``handoff_status``."""
+    """Authenticated host answer for ``handoff_contract``/``handoff_status``.
+
+    Reads use the same authorization as writes: a revoked owner or a deleted
+    research session closes the socket's answer, not only its ability to write.
+    """
     row = await for_run(session, run_id)
     if row is None:
         raise CollaborationError("contract_missing")
     if row.contract_version != CONTRACT_VERSION:
         raise CollaborationError("unknown_contract_version")
+    await _authorize(session, row)
     return {
         "ok": True,
         "contract": contract_of(row, await _role(session, row.participant_id)),
@@ -327,6 +373,9 @@ async def record_registration(
         raise CollaborationError(_TERMINAL_CONFLICT)
     if row.outcome == "registered":
         return
+    # Certifying an obligation is a write: a revoked owner or a deleted session
+    # must not be able to turn a lawful message into business completion.
+    await _authorize(session, row, lock=True)
     row.outcome, row.message_id = "registered", message.id
     row.error_code = None
     row.outcome_version += 1
@@ -365,23 +414,9 @@ async def record_decision(
     row = await for_run(session, run_id)
     if row is None or row.obligation != "resolve_handoff":
         raise CollaborationError("handoff_contract_required")
-    space = await session.get(sl.SuperLinkSpace, row.space_id, with_for_update=True)
-    run = await session.get(store.Run, run_id, with_for_update=True)
-    member = await session.get(sl.SuperLinkParticipant, row.participant_id)
-    owner = await session.get(store.User, space.user_id) if space is not None else None
-    # Re-authorize inside the write transaction: a revoked owner, a rebind of the
-    # member to another session, or a Run outside that session must not be able
-    # to write an outcome (and therefore must produce no event).
-    if (
-        space is None
-        or run is None
-        or member is None
-        or owner is None
-        or owner.status != "active"
-        or member.space_id != row.space_id
-        or member.session_id != run.session_id
-    ):
-        raise CollaborationError("handoff_not_authorized")
+    # Re-authorize inside the write transaction (owner, live session, Run/member
+    # binding) so a refused call writes no state and stages no event.
+    space, run = await _authorize(session, row, lock=True)
     finalization = await session.get(sl.SuperLinkFinalization, run_id)
     if (
         space.control_state in {"stopping", "stopped"}

@@ -37,6 +37,20 @@ from server.super_link.contracts import DISPATCH_MARKER
 
 logger = logging.getLogger(__name__)
 
+
+async def assert_collaboration_launch_enabled(run_id: uuid.UUID) -> None:
+    """Recheck durable routing after an in-memory queue wait, using only base tables."""
+    if get_config().super_link_enabled:
+        return
+    async with store.get_sessionmaker()() as session:
+        addendum = await session.scalar(
+            select(store.RunDispatch.prompt_addendum).where(store.RunDispatch.run_id == run_id)
+        )
+    if (addendum or "").startswith(DISPATCH_MARKER):
+        from server.super_link.contracts import CollaborationError
+
+        raise CollaborationError("super_link_disabled")
+
 #: 契约 §7 的派发状态；与 Run 状态分离。
 PENDING = "pending"
 CLAIMED = "claimed"

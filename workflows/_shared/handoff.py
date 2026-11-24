@@ -392,6 +392,9 @@ RECOVERY_ALLOWED_TOOLS = frozenset(
         "download_file",
         "create_file",
         "write_file",
+        # Scoped member -> team file handoff: the only legal source of
+        # ``submit_report.attachments`` refs, so recovery must keep it.
+        "publish_handoff",
         "file_editor_create",
         "file_editor_str_replace",
         "file_editor_view",
