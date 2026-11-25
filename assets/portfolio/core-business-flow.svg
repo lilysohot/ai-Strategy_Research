@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000" role="img" aria-labelledby="title desc">
+  <title id="title">投研工作台：让研究与跟进形成闭环</title>
+  <desc id="desc">用户设定目标。Team 研究团队分析资料并形成结论，经 Super-link 检查交付后，由 Single 跟进助手独立核验、建立监控。新变化和新问题通过 Super-link 回到研究团队，推动补充研究。用户得到研究结论、跟进清单和变化提醒。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#8795aa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <marker id="loopArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#4266dc" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker>
+    <style>
+      text { font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif; }
+      .ink { fill: #182a43; }
+      .muted { fill: #617086; }
+      .body { font-size: 24px; fill: #4c5d74; }
+      .label { font-size: 20px; fill: #617086; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 2.7; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1000" fill="#f7f9fc"/>
+  <rect x="72" y="65" width="36" height="5" rx="2.5" fill="#4266dc"/>
+  <text x="124" y="75" font-size="20" letter-spacing="2" class="muted">投研工作台 / 核心业务</text>
+  <text x="72" y="151" font-size="52" font-weight="700" class="ink">让研究与跟进形成闭环</text>
+  <text x="74" y="198" font-size="25" class="muted">从一次研究，走向有依据、可持续的跟进。</text>
+
+  <!-- Goal entry -->
+  <rect x="100" y="246" width="400" height="66" rx="33" fill="#eaf0fc"/>
+  <g class="icon" color="#4266dc" transform="translate(126 264)"><circle cx="14" cy="8" r="6"/><path d="M3 30v-3a11 11 0 0 1 22 0v3"/></g>
+  <text x="170" y="288" font-size="25" font-weight="600" fill="#2c4c9f">用户设定目标与关注对象</text>
+  <path d="M300 313V352" fill="none" stroke="#8795aa" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="1500" y="288" text-anchor="end" class="label">用户可随时查看进展、调整方向或暂停</text>
+
+  <!-- Research -->
+  <rect x="100" y="366" width="400" height="286" rx="22" fill="#fff" stroke="#dce3ed" stroke-width="1.5"/>
+  <text x="132" y="410" font-size="18" font-weight="600" letter-spacing="1.2" class="muted">01 / TEAM 研究团队</text>
+  <g class="icon" color="#4266dc" transform="translate(425 390)"><circle cx="15" cy="15" r="11"/><path d="m23 23 10 10M10 18l4-6 4 3 4-7"/></g>
+  <text x="132" y="476" font-size="36" font-weight="700" class="ink">发现与研究</text>
+  <text x="132" y="526" class="body">读取研报与市场信息</text>
+  <text x="132" y="565" class="body">分析对象，形成研究结论</text>
+  <line x1="132" y1="593" x2="468" y2="593" stroke="#e8edf4"/>
+  <text x="132" y="626" font-size="20" fill="#4266dc">回答：为什么值得关注？</text>
+
+  <!-- Handoff -->
+  <rect x="600" y="366" width="400" height="286" rx="22" fill="#edf2ff" stroke="#b8c9f7" stroke-width="1.5"/>
+  <text x="632" y="410" font-size="18" font-weight="600" letter-spacing="1.2" fill="#4664ad">02 / SUPER-LINK 协作层</text>
+  <g class="icon" color="#4266dc" transform="translate(930 389)"><path d="m12 5 6-3 7 6-1 7-8 8M16 28l-6 3-7-6 1-7 8-8M10 22l12-13"/></g>
+  <text x="632" y="476" font-size="36" font-weight="700" class="ink">可靠交接</text>
+  <text x="632" y="526" class="body">独立核查证据与可执行性</text>
+  <text x="632" y="565" class="body">合格交付按序派发</text>
+  <line x1="632" y1="593" x2="968" y2="593" stroke="#d3def8"/>
+  <text x="632" y="626" font-size="20" fill="#4266dc">确保：有依据，接得住</text>
+
+  <!-- Follow-up -->
+  <rect x="1100" y="366" width="400" height="286" rx="22" fill="#fff" stroke="#dce3ed" stroke-width="1.5"/>
+  <text x="1132" y="410" font-size="18" font-weight="600" letter-spacing="1.2" class="muted">03 / SINGLE 跟进助手</text>
+  <g class="icon" color="#16816e" transform="translate(1425 389)"><rect x="0" y="2" width="33" height="25" rx="4"/><path d="M5 17h6l4-9 5 15 4-6h5M11 33h11M16 27v6"/></g>
+  <text x="1132" y="476" font-size="36" font-weight="700" class="ink">核验与监控</text>
+  <text x="1132" y="526" class="body">独立核验，决定如何跟进</text>
+  <text x="1132" y="565" class="body">建立监控，持续观察变化</text>
+  <line x1="1132" y1="593" x2="1468" y2="593" stroke="#e8edf4"/>
+  <text x="1132" y="626" font-size="20" fill="#16816e">回答：现在是否仍然成立？</text>
+
+  <!-- Forward flow -->
+  <path d="M511 493H585" fill="none" stroke="#8795aa" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="550" y="470" text-anchor="middle" font-size="18" class="muted">成果</text>
+  <path d="M1011 493H1085" fill="none" stroke="#8795aa" stroke-width="2.2" marker-end="url(#arrow)"/>
+  <text x="1050" y="470" text-anchor="middle" font-size="18" class="muted">交付</text>
+
+  <!-- Feedback flow -->
+  <path d="M1300 654V710Q1300 734 1276 734H324Q300 734 300 710V669" fill="none" stroke="#4266dc" stroke-width="2.5" marker-end="url(#loopArrow)"/>
+  <rect x="520" y="708" width="560" height="50" rx="25" fill="#f7f9fc"/>
+  <text x="800" y="741" text-anchor="middle" font-size="25" font-weight="600" fill="#3456bd">新变化 / 新问题 → 触发补充研究</text>
+  <text x="800" y="786" text-anchor="middle" font-size="20" class="muted">反馈仍经 Super-link 核查与派发，双方保留独立判断</text>
+
+  <!-- Business value -->
+  <line x1="100" y1="833" x2="1500" y2="833" stroke="#dce3ed"/>
+  <text x="100" y="881" font-size="20" class="muted">用户获得</text>
+  <text x="270" y="883" font-size="27" font-weight="600" class="ink">有依据的研究结论</text>
+  <circle cx="568" cy="873" r="3" fill="#a5b2c5"/>
+  <text x="618" y="883" font-size="27" font-weight="600" class="ink">可持续的跟进清单</text>
+  <circle cx="917" cy="873" r="3" fill="#a5b2c5"/>
+  <text x="967" y="883" font-size="27" font-weight="600" class="ink">可追溯的变化记录</text>
+  <text x="100" y="945" font-size="18" fill="#8190a4">共同目标 · 各自判断 · 成果交接 · 持续反馈</text>
+  <text x="1500" y="945" text-anchor="end" font-size="18" fill="#8190a4">业务逻辑示意</text>
+</svg>

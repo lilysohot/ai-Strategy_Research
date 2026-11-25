@@ -363,8 +363,10 @@ async def test_inbox_read_uses_bound_channel_and_rejects_children(case, monkeypa
     sessions, uid, pair = case
     source = await make_run(sessions, uid, pair, status="running", archive=False)
     await runtime.prepare(source.run_id, None)
-    # Four legal UTF-8 attachments can exceed 1 MiB on the wire after JSON escaping.
-    evidence_text = "\x01" * 64_000
+    # Four legal UTF-8 attachments with control characters expand sixfold when the
+    # review envelope is JSON-escaped, and an unknown tokenizer is measured in
+    # bytes (contracts §10), so keep the escaped total inside the review budget.
+    evidence_text = "\x01" * 5_000
     digest = hashlib.sha256(evidence_text.encode()).hexdigest()
     refs = []
     for index in range(4):

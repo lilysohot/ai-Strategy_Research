@@ -13,10 +13,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import (
     DDL,
     JSON,
@@ -1712,6 +1713,52 @@ class LLMCredentialError(Exception):
     still claimed ``user-config`` (F07-KEY-1). Callers must treat this as
     fail-closed: refuse the submission instead of rerouting it.
     """
+
+
+@dataclass(frozen=True)
+class LLMCallConfig:
+    """One consistent snapshot of a user's config, ready for an outbound call.
+
+    ``api_key`` is excluded from ``repr`` so an accidental log or traceback cannot
+    carry the secret. Nothing else here is sensitive.
+    """
+
+    config_id: uuid.UUID
+    model: str
+    base_url: str
+    params: dict | None
+    last_verify_ok: bool | None
+    api_key: str = field(repr=False)
+
+
+async def load_llm_call_config(*, user_id: uuid.UUID, config_id: uuid.UUID) -> LLMCallConfig:
+    """Read one config and decrypt its key from *that same read*.
+
+    Binding a decision to a config id is not enough when the row is read twice: an
+    update landing between the reads yields "old endpoint + new key". This reads
+    the row once under ownership, decrypts the ciphertext it just read, and returns
+    a plain snapshot — no session or lock is held afterwards, so a slow HTTP call
+    never sits inside a transaction.
+
+    Expected decryption failures (rotated master key, corrupted ciphertext) are
+    converted to :class:`LLMCredentialError`; a database failure is not, so it
+    cannot masquerade as "no credentials".
+    """
+    cfg = await _get_owned_config(user_id, config_id)
+    try:
+        api_key = decrypt_api_key(cfg.api_key_cipher)
+    except InvalidToken as exc:
+        raise LLMCredentialError(
+            f"LLM config {config_id} exists but its api_key cannot be decrypted"
+        ) from exc
+    return LLMCallConfig(
+        config_id=cfg.id,
+        model=cfg.model,
+        base_url=cfg.base_url,
+        params=cfg.params_json,
+        last_verify_ok=cfg.last_verify_ok,
+        api_key=api_key,
+    )
 
 
 async def user_llm_cred_state(*, user_id: uuid.UUID) -> str:

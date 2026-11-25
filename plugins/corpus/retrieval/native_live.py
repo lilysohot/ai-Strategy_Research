@@ -126,12 +126,18 @@ def _date(names: list[str], reviewed: str | None, admitted: str | None) -> tuple
     if reviewed or admitted:
         return reviewed or admitted, "reviewed_metadata" if reviewed else "admission"
     values = set()
+    today_year = date.today().year
     for name in names:
         for match in re.finditer(r"(?<!\d)(20\d{2})[-._]?(\d{2})[-._]?(\d{2})(?!\d)", name):
             try:
-                values.add(date(*map(int, match.groups())).isoformat())
+                parsed = date(*map(int, match.groups()))
             except ValueError:
                 continue
+            # A filename cannot carry a publication date in the future; sequences
+            # like "macro_2426_1123" must not parse as year 2426.
+            if parsed.year > today_year:
+                continue
+            values.add(parsed.isoformat())
     return (
         (next(iter(values)), "unambiguous_filename_date")
         if len(values) == 1

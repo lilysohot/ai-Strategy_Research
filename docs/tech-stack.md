@@ -59,6 +59,126 @@ api 容器 (frontier-web 镜像, FastAPI 单实例)
 外部: PostgreSQL 16 容器(业务库) │ **PostgreSQL 18.6 容器(语料库 corpus-db，独立实例)** │ run_dir(trajectories/engine.log/outputs) │ 用户 LLM 端点 │ fuyao 同花顺 REST 数据源
 ```
 
+### 1.1 业务系统与 Super-link：系统架构 / 数据流总图
+
+以下按 **2026-11-25 仓库代码**补充，展示 Web 投研业务系统与 Super-link 的连接关系。
+Super-link 是服务端内的可选协作模块，复用现有运行入口；图中分框表示职责边界，不表示
+独立部署服务。代码存在不代表当前环境已启用或完成业务验收；早期章节的历史状态不由本图改写。
+
+```mermaid
+flowchart TB
+    UI["用户 · Vue 投研工作台<br/>普通研究 / Super-link 空间 / 运行控制"]
+
+    subgraph HOST["业务服务层 · FastAPI"]
+        API["① REST 接口与身份校验<br/>目标、会话、任务、审批与控制"]
+        WATCH["监控服务<br/>行情采集、条件判断、触发请求"]
+        QUEUE["④ 既有 RunDispatch 与 Orchestrator<br/>同会话 FIFO · 不同会话可并行"]
+        VIEW["⑥ 查询与展示接口<br/>空间快照 / SSE / 归档产物与轨迹"]
+    end
+
+    subgraph SL["Super-link 协作层 · server/super_link · 显式启用"]
+        SPACE["空间与参与方管理<br/>共同目标 · Team / Single 会话关联"]
+        PUB["③ 交付登记与正式发布<br/>成功退出 + 本方上下文保存 + 证据校验"]
+        TRANS["可靠投递<br/>PG outbox → Redis Streams 通知 → 持久收件"]
+        CHECK["独立旁路核查<br/>目标一致性 / 证据 / 下一步可执行性"]
+        ADMIT["执行准入与反馈处理<br/>检查回执、目标版本、暂停状态与预算"]
+        INBOX["仅供参考的合格交付<br/>收件箱 · 等本方后续 Run 主动读取"]
+    end
+
+    subgraph AGENT["既有 Agent 执行层 · 每个 Run 独立 worker 进程"]
+        TEAM["Team 会话<br/>研究、分析与策略<br/>协调员 + 内部并行成员"]
+        SINGLE["Single 会话<br/>独立核验、持续跟进与监控"]
+        TOOLS["⑤ 按角色与配置开放的工具<br/>研报检索取证 / 行情计算 / 文件与监控"]
+        LLM["模型服务<br/>各 Agent 与独立核查调用"]
+    end
+
+    subgraph DATA["数据与持久化 · 按职责分离"]
+        PG[("业务 PostgreSQL<br/>会话 / Run / 业务资料与快照<br/>各会话独立上下文<br/>协作记录 / 核查 / outbox / 事实事件")]
+        CORPUS[("独立语料 PostgreSQL<br/>研报、索引、版本与原文证据")]
+        FILES[("运行文件与归档<br/>附件 / 产物 / trajectory")]
+        MARKET["外部行情数据源"]
+    end
+
+    UI -->|目标、问题、控制操作| API
+    API -->|创建协作空间与首轮任务| SPACE
+    API -->|普通研究或人工后续请求| QUEUE
+    SPACE -->|首次 Team Run| QUEUE
+    MARKET -->|观测值| WATCH
+    WATCH -->|监控触发请求| QUEUE
+    QUEUE -->|② 启动 Team Run| TEAM
+    QUEUE -->|② 启动 Single Run| SINGLE
+
+    TEAM -->|自主提交交付意图| PUB
+    SINGLE -->|自主提交交付意图| PUB
+    PUB -->|满足收尾条件后发布| TRANS
+    TRANS -->|已收件，尚待核查| CHECK
+    CHECK -->|仅返回核查回执| ADMIT
+    ADMIT -->|通过或附条件通过，且明确请求执行| QUEUE
+    ADMIT -->|不合格交付的补正请求回原发送方| QUEUE
+    ADMIT -->|通过或附条件通过，无执行请求| INBOX
+    INBOX -->|本方读取，运行开始时冻结可见范围| TOOLS
+
+    TEAM <-->|工具调用与结果| TOOLS
+    SINGLE <-->|工具调用与结果| TOOLS
+    TEAM <-->|模型请求与响应| LLM
+    SINGLE <-->|模型请求与响应| LLM
+    CHECK <-->|独立核查请求与结论| LLM
+    TOOLS <-->|CorpusService 检索与取证| CORPUS
+    MARKET -->|行情与指标| TOOLS
+    TOOLS <-->|本轮文件读写| FILES
+    TOOLS -->|Single 监控专属工具| WATCH
+
+    API <-->|业务读写| PG
+    QUEUE <-->|运行、派发与各自上下文| PG
+    PUB -->|固定交付、证据及发布记录| PG
+    ADMIT <-->|检查结果与准入记录| PG
+    PG -->|一致性快照与已提交事实| VIEW
+    FILES -->|归档读取与回放| VIEW
+    TEAM -.->|临时运行预览| VIEW
+    SINGLE -.->|临时运行预览| VIEW
+    VIEW -->|REST / SSE / 下载| UI
+
+    classDef entry fill:#eff6ff,stroke:#2563eb,color:#172554
+    classDef collaboration fill:#f0fdfa,stroke:#0f766e,color:#134e4a
+    classDef execution fill:#faf5ff,stroke:#7e22ce,color:#3b0764
+    classDef storage fill:#fffbeb,stroke:#b45309,color:#451a03
+    class UI,API,WATCH,QUEUE,VIEW entry
+    class SPACE,PUB,TRANS,CHECK,ADMIT,INBOX collaboration
+    class TEAM,SINGLE,TOOLS,LLM execution
+    class PG,CORPUS,FILES,MARKET storage
+```
+
+**读图顺序**：① 用户提出共同目标 → ② 启动独立会话的一轮运行 → ③ Agent 自主登记交付，
+宿主在收尾条件满足后发布、投递并核查 → ④ 合格执行请求进入目标会话队列 → ⑤ 接收方结合
+自身上下文调用数据工具并形成判断 → ⑥ 结果、交付状态和运行进展回到工作台。后续可反向
+交付给另一方，但不要求固定往返；普通研究直接使用既有运行链路。
+
+图中实线表示请求、数据或持久记录的流向，虚线表示临时预览；均不代表同步调用或验收完成。
+为便于阅读，省略部分模块直接读写业务库、worker 轨迹落盘和控制转发的连线。
+
+- **协作与研究分工**：Team 对外是一个完整参与方；成员通信仍留在其内部 AgentBus。
+  双方各自保存业务判断与原生上下文，跨会话传递固定交付及证据，不交换私有对话历史。
+- **核查与执行分工**：旁路只返回回执，Super-link 负责准入、反馈和派发。补正请求由执行器
+  按规则排回原发送方；技术故障先重试或挂起，不自动视为合格，也不无限重跑模型。
+  无执行请求的合格信息留在收件箱，收到、读取、采用与执行完成分别记账。
+- **持久化与通知分工**：协作表位于业务库，使用独立 metadata / 可选迁移；语料库是独立实例。
+  Redis Streams 只运输交付 ID，持久收件后再 ACK；正文、证据、检查与执行状态以 PG 为准。
+  空间 SSE 的 Redis Pub/Sub 也只负责唤醒，事实事件从 PG 读取；临时预览不能替代归档或正式交付。
+- **运行边界**：人工、监控、协作请求在同一接收会话内按 FIFO 执行，未完成收尾阻止后续启动；
+  Team 与 Single 两个会话可并行。协作会话各自延续上下文；普通 watch 仍只读最近人工上下文。
+  工具以实际角色和配置为准；本图不表示已接入交易下单或已实现外部 A2A 协议。
+
+本图核对入口（实现与验收状态分别查阅）：
+
+| 图中部分 | 代码 / 契约依据 |
+|---|---|
+| 用户入口与空间管理 | [SuperLinkView.vue](../web/src/views/SuperLinkView.vue)、[Super-link 路由](../server/routes/super_link.py) |
+| 既有运行与顺序派发 | [Orchestrator](../server/orchestrator.py)、[RunDispatch](../server/dispatch_outbox.py) |
+| 登记、发布、收件、旁路与准入 | [通信模块说明](../server/super_link/README.md)、[runtime.py](../server/super_link/runtime.py)、[transport.py](../server/super_link/transport.py)、[coordination.py](../server/super_link/coordination.py) |
+| 事实、快照与临时预览 | [events.py](../server/super_link/events.py)、[stream.py](../server/super_link/stream.py)、[output.py](../server/super_link/output.py) |
+| 数据工具与监控边界 | [资料检索与上下文](corpus-retrieval.md)、[Agent 驱动监控](design/agent-driven-price-monitoring.md) |
+| 产品范围与实施验收 | [Super-link 规格](design/super-link-prd.md)、[通信建设计划](plan/super-link-communication-foundation.md)、[角色输出实施记录](plan/super-link-agent-studio-output.md) |
+
 ## 2. 代码组织（monorepo 决策）
 
 **在 FrontierAgent 仓库内延续，不另起仓库。** 三条硬约束：

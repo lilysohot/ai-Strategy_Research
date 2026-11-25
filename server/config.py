@@ -78,6 +78,11 @@ class ServerConfig(BaseSettings):
     # Delivery evidence contract: 0 disables v3 (packages, prepare tool), 3 enables.
     super_link_evidence_contract: int = Field(default=0, ge=0, le=3)
     super_link_max_automatic_runs: int = Field(default=20, ge=1, le=1000)
+    # Declared input capacity of the model the reviewer actually calls. The review
+    # input budget is this value minus INSPECTOR_OUTPUT_RESERVE_TOKENS. Leaving it
+    # unset is a configuration problem rather than a guess: the research profile's
+    # own default says nothing about an unrelated reviewer endpoint.
+    super_link_inspector_max_input_tokens: int | None = Field(default=None, ge=1024, le=4_000_000)
     super_link_redis_url: str = "redis://127.0.0.1:6379/0"
     super_link_namespace: str = "super-link:v1"
     # Environment prefix for event Pub/Sub channels; tests use an isolated value.
@@ -90,9 +95,7 @@ class ServerConfig(BaseSettings):
     super_link_sse_max_age_seconds: float = Field(default=300.0, gt=0)
     super_link_sse_max_connections: int = Field(default=8, ge=1, le=256)
     super_link_sse_buffer_frames: int = Field(default=256, ge=1, le=4096)
-    super_link_sse_buffer_bytes: int = Field(
-        default=1024 * 1024, ge=4096, le=16 * 1024 * 1024
-    )
+    super_link_sse_buffer_bytes: int = Field(default=1024 * 1024, ge=4096, le=16 * 1024 * 1024)
     # A blocked ASGI send or a full per-connection buffer must not hold the
     # lease forever; this is the per-chunk send/buffer deadline.
     super_link_sse_send_timeout_seconds: float = Field(default=15.0, gt=0)

@@ -12,16 +12,22 @@ from pathlib import Path
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server import artifacts, store
 from server.config import get_config, run_dir_for
-from server.super_link import events, handoff
+from server.super_link import events, handoff, review_input
 from server.super_link import models as sl
 from server.super_link.contracts import CollaborationError
-from server.super_link.coordination import automatic_budget, enqueue_automatic
+from server.super_link.coordination import (
+    MAX_REVISIONS_PER_CHAIN,
+    NO_PROGRESS_LIMIT,
+    automatic_budget,
+    chain_exhausted,
+    enqueue_automatic,
+)
 from server.super_link.process_witness import group_is_gone
 
 
@@ -35,6 +41,7 @@ class RecoveryRequest(BaseModel):
         "abandon_finalization",
         "extend_budget",
         "handoff_retry",
+        "correction_credit",
     ]
     idempotency_key: uuid.UUID
     target_id: uuid.UUID | None = None
@@ -376,6 +383,86 @@ async def recover(user_id: uuid.UUID, space_id: uuid.UUID, request: RecoveryRequ
                 source_kind="space",
                 source_id=str(space_id),
             )
+        elif request.action == "correction_credit":
+            message = (
+                await session.get(sl.SuperLinkMessage, request.target_id)
+                if request.target_id
+                else None
+            )
+            if message is None or message.space_id != space_id:
+                raise CollaborationError("not_found")
+            root = message.correction_root_id or message.id
+            chain = await session.get(
+                sl.SuperLinkCorrectionChain, (space_id, root), with_for_update=True
+            )
+            if chain is None:
+                raise CollaborationError("not_found")
+            # One credit per chain, and a repeat is a no-op. ``halted_*`` records
+            # why correction stopped, so granting never rewrites it.
+            granted = chain.correction_credits < 1
+            if granted:
+                chain.correction_credits = 1
+            reopened: list[sl.SuperLinkFeedback] = []
+            if granted:
+                # A halt the dispatcher already saw is not a dead end: reopen the
+                # rows *this reason* blocked. Holds from any other cause, already
+                # dispatched rows and exhausted attempt budgets stay untouched.
+                reopened = list(
+                    await session.scalars(
+                        select(sl.SuperLinkFeedback)
+                        .join(
+                            sl.SuperLinkMessage,
+                            sl.SuperLinkMessage.id == sl.SuperLinkFeedback.message_id,
+                        )
+                        .where(
+                            sl.SuperLinkMessage.space_id == space_id,
+                            or_(
+                                sl.SuperLinkMessage.correction_root_id == root,
+                                sl.SuperLinkMessage.id == root,
+                            ),
+                            sl.SuperLinkFeedback.run_id.is_(None),
+                            sl.SuperLinkFeedback.held.is_(True),
+                            sl.SuperLinkFeedback.error_code == "correction_chain_halted",
+                            sl.SuperLinkFeedback.attempts < sl.SuperLinkFeedback.attempt_limit,
+                        )
+                        .with_for_update()
+                    )
+                )
+                for feedback in reopened:
+                    # Attribution belongs to the row being reopened. The grant may
+                    # target the chain root while it wakes a revision's feedback,
+                    # and that revision's Run is not the request target's Run.
+                    owner = await session.get(sl.SuperLinkMessage, feedback.message_id)
+                    feedback.held, feedback.retry_at, feedback.error_code = False, None, None
+                    await events.stage_for_space(
+                        session,
+                        space_id,
+                        type="sl.feedback.changed",
+                        change_key=(
+                            f"feedback:{feedback.message_id}:credit:{request.idempotency_key}"
+                        ),
+                        data={
+                            "message_id": str(feedback.message_id),
+                            "review_number": feedback.review_number,
+                            "run_id": None,
+                            "attempts": feedback.attempts,
+                            "error_code": None,
+                            "credit_granted": True,
+                        },
+                        invalidate=("deliveries", "runs", "actions"),
+                        source_kind="delivery",
+                        source_id=str(feedback.message_id),
+                        participant_id=owner.recipient_id if owner else None,
+                        run_id=owner.source_run_id if owner else None,
+                    )
+            result.update(
+                credited=granted,
+                outcome="correction_credit_granted" if granted else "correction_credit_present",
+                correction_credits=chain.correction_credits,
+                root_message_id=str(root),
+                halted_reason=chain.halted_reason,
+                reopened=len(reopened),
+            )
         elif request.action == "handoff_retry":
             result.update(await _handoff_retry(session, space, request, space_id))
         elif request.action in {"finalization_retry", "abandon_finalization"}:
@@ -636,6 +723,33 @@ async def run_status(session: AsyncSession, run_id: uuid.UUID | None) -> dict | 
     }
 
 
+def _evidence_projection(row: sl.SuperLinkEvidence) -> dict:
+    """One bound evidence item, metadata only.
+
+    The status payload also travels in SSE frames, so the bounded text stays out
+    of it (it is read through the authenticated detail path). Field names and
+    semantics are the ones ``review_input.evidence_item`` sends the reviewer, so
+    the page and the reviewer cannot describe the same tag differently.
+    """
+    return {
+        "name": row.rel_path,
+        "sha256": row.sha256,
+        "material_type": row.material_type,
+        "source_kind": row.source_kind,
+        "source_ref": row.source_ref,
+        "attests": [tag for tag in (row.attests or "").split(",") if tag],
+        "source_message_id": str(row.source_message_id) if row.source_message_id else None,
+        "source_run_id": str(row.source_run_id) if row.source_run_id else None,
+        "verification_status": row.verification_status,
+        "verification_scope": row.verification_scope_json,
+        "locator": row.locator_json,
+        "collected_at": _time(row.collected_at),
+        "source_time": _time(row.source_time),
+        "source_time_unknown": row.source_time_unknown,
+        "supports": row.supports,
+    }
+
+
 async def delivery_status(
     session: AsyncSession, message: sl.SuperLinkMessage, *, detail: bool = False
 ) -> dict:
@@ -727,6 +841,16 @@ async def delivery_status(
     space = await session.get(sl.SuperLinkSpace, message.space_id)
     if space and delivery_cancelled(space, message) and recipient_run is None:
         phase = "cancelled_by_stop"
+    evidence_rows = list(
+        await session.scalars(
+            select(sl.SuperLinkEvidence)
+            .where(sl.SuperLinkEvidence.message_id == message.id)
+            .order_by(sl.SuperLinkEvidence.rel_path)
+        )
+    )
+    # A revision inherits its chain root; a first delivery roots itself.
+    root_id = message.correction_root_id or message.id
+    chain = await session.get(sl.SuperLinkCorrectionChain, (message.space_id, root_id))
     result = {
         "message_id": str(message.id),
         "space_id": str(message.space_id),
@@ -784,6 +908,37 @@ async def delivery_status(
         if feedback
         else None,
         "correction": correction,
+        # Provenance, never a "verified" collapse: the same tags and the same
+        # fixed legend the reviewer reads, without the bound text.
+        "evidence": {
+            "contract": f"v{message.content_json.get('schema_version', 1)}",
+            "items": [_evidence_projection(row) for row in evidence_rows],
+            "legend": review_input.EVIDENCE_LEGEND,
+        },
+        # Why automatic correction stopped, and whether a human credit is still
+        # available: the two facts a reader needs to tell "waiting" from "stuck".
+        "correction_chain": (
+            {
+                "root_message_id": str(root_id),
+                "revisions": chain.revisions,
+                "revision_limit": MAX_REVISIONS_PER_CHAIN,
+                "no_progress_streak": chain.no_progress_streak,
+                "no_progress_limit": NO_PROGRESS_LIMIT,
+                "exhausted": chain_exhausted(chain),
+                # Frozen derivation: only a credit on an exhausted chain buys a
+                # dispatch. Showing it separately stops "credit granted" from
+                # being read as "still blocked".
+                "correction_credit_available": bool(
+                    chain.correction_credits > 0 and chain_exhausted(chain)
+                ),
+                "halted_reason": chain.halted_reason,
+                "halted_at": _time(chain.halted_at),
+                "correction_credits": chain.correction_credits,
+                "resumed_at": _time(chain.resumed_at),
+            }
+            if chain is not None
+            else None
+        ),
     }
     if detail:
         result["content"] = message.content_json

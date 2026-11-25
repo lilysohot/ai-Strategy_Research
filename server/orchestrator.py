@@ -104,7 +104,9 @@ def super_link_evidence_addendum(contract: int | None) -> str:
         "正文必须不变，新修订用新 key 并提交完整正文。登记（registered）与"
         " resolve_super_link_handoff 的结束/异议互斥，二选一。取证受预算约束："
         "超出时缩小来源或范围，不要扩大检索或改写已有正文；材料不足时优先补研究或缩小结论，"
-        "不要为填满证据而重写原始正文。"
+        "不要为填满证据而重写原始正文。正文若含具体事实、数字、日期或外部引用，必须声明"
+        " materials_support 并引用已准备的包；no_material_facts 只用于不含任何外部事实的"
+        "纯过程性交付，不得用来规避取证，否则旁路只能得到空证据并判定不通过。"
     )
 
 

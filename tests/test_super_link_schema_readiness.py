@@ -1,5 +1,7 @@
 """Enabled collaboration must not serve a partially upgraded schema."""
 
+from pathlib import Path
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
@@ -8,8 +10,26 @@ from server import readiness, store
 from server.config import get_config
 from server.super_link.models import Base
 
+_HEAD = object()
 
-async def seed(monkeypatch, *, revision="sl_0009_run_evidence_version"):
+
+def _current_head() -> str:
+    """The migration head the shipped versions directory actually declares.
+
+    Derived, never hard-coded: a fixture pinned to an old revision turns every
+    readiness test red the moment a migration lands.
+    """
+    graph = readiness.migration_graph(
+        Path(readiness.__file__).parent / "super_link" / "alembic" / "versions"
+    )
+    parents = {parent for downs in graph.values() for parent in downs}
+    heads = sorted(set(graph) - parents)
+    assert len(heads) == 1
+    return heads[0]
+
+
+async def seed(monkeypatch, *, revision=_HEAD):
+    revision = _current_head() if revision is _HEAD else revision
     await store.init_db()
     async with store.get_engine().begin() as c:
         await c.run_sync(Base.metadata.create_all)

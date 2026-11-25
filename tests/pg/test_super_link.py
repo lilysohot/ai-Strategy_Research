@@ -1,6 +1,7 @@
 """Real PG/Redis recovery tests. Uses a dedicated registered DB and stream only."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -543,3 +544,524 @@ async def test_concurrent_web_creation_starts_exactly_one_initial_run(case, monk
         assert await session.scalar(select(func.count()).select_from(store.RunDispatch)) == 1
         assert await session.scalar(select(func.count()).select_from(store.Turn)) == 1
         assert len(await store.list_sessions(user_id=uid, ordinary_only=True)) == 0
+
+
+# — 任务 04：额度并发、重启持久性与预算目标绑定 ————————————————————————
+#
+# Harness: this module is the **registered test database** entry
+# (``PG_INTEGRATION=1`` + ``SERVER_DATABASE_URL`` + ``PG_BUSINESS_TEST_DB``), not
+# the disposable ``SL_TEST_PG_URL`` evidence harness in
+# ``tests/test_super_link_evidence_pg.py``. The two must not be mixed: that one
+# drops ``public`` and rebuilds the schema, this one truncates a migrated DB.
+
+#: Reads the persisted chain and its dispatch through a *separate process*. The
+#: reader imports nothing from ``server``: it opens the DSN it is handed, so no
+#: in-process identity map, connection or cached engine can be mistaken for
+#: persisted state.
+_RESTART_READER = r"""
+import asyncio
+import json
+import os
+import sys
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+def _iso(value):
+    return None if value is None else value.isoformat()
+
+
+async def main() -> None:
+    engine = create_async_engine(os.environ["SL_RESTART_DSN"])
+    try:
+        async with engine.connect() as connection:
+            chain = (
+                await connection.execute(
+                    text(
+                        "SELECT revisions, no_progress_streak, halted_reason, halted_at, "
+                        "correction_credits, resumed_at "
+                        "FROM super_link_correction_chains "
+                        "WHERE space_id = :space AND root_message_id = :root"
+                    ),
+                    {"space": sys.argv[1], "root": sys.argv[2]},
+                )
+            ).mappings().one()
+            feedback = (
+                await connection.execute(
+                    text(
+                        "SELECT run_id, held, error_code FROM super_link_feedback "
+                        "WHERE message_id = :message"
+                    ),
+                    {"message": sys.argv[3]},
+                )
+            ).mappings().one()
+            runs = (
+                await connection.execute(
+                    text("SELECT count(*) FROM runs WHERE id = :run"),
+                    {"run": feedback["run_id"]},
+                )
+            ).scalar_one()
+            outbox = (
+                await connection.execute(
+                    text("SELECT count(*) FROM run_dispatch_outbox WHERE run_id = :run"),
+                    {"run": feedback["run_id"]},
+                )
+            ).scalar_one()
+        print(
+            json.dumps(
+                {
+                    "revisions": chain["revisions"],
+                    "no_progress_streak": chain["no_progress_streak"],
+                    "halted_reason": chain["halted_reason"],
+                    "halted_at": _iso(chain["halted_at"]),
+                    "correction_credits": chain["correction_credits"],
+                    "resumed_at": _iso(chain["resumed_at"]),
+                    "feedback_run_id": str(feedback["run_id"]),
+                    "feedback_held": feedback["held"],
+                    "feedback_error": feedback["error_code"],
+                    "runs": runs,
+                    "outbox": outbox,
+                }
+            )
+        )
+    finally:
+        await engine.dispose()
+
+
+asyncio.run(main())
+"""
+
+#: Reads every stored attempt snapshot of one message, again from a new process.
+_ATTEMPT_READER = r"""
+import asyncio
+import json
+import os
+import sys
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+def _snapshot(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
+async def main() -> None:
+    engine = create_async_engine(os.environ["SL_RESTART_DSN"])
+    try:
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text(
+                        "SELECT number, model_snapshot FROM super_link_review_attempts "
+                        "WHERE message_id = :message ORDER BY number"
+                    ),
+                    {"message": sys.argv[1]},
+                )
+            ).mappings().all()
+        print(json.dumps({str(row["number"]): _snapshot(row["model_snapshot"]) for row in rows}))
+    finally:
+        await engine.dispose()
+
+
+asyncio.run(main())
+"""
+
+
+def _read_in_new_process(script: str, *args: str) -> dict:
+    from server.config import get_config
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "SL_RESTART_DSN": get_config().database_url},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+async def test_concurrent_credit_consumption_queues_exactly_one_run(case, monkeypatch):
+    """Four independent sessions race for one chain, one credit and one feedback."""
+    from server.config import get_config
+    from server.super_link import coordination
+    from tests.test_super_link_correction_chain import (
+        _delivered,
+        _grant,
+        _issues,
+        _patch_chain,
+    )
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    # The registered-DB fixture does not pin a reviewer capacity (that pin lives
+    # in ``tests/conftest.py`` for the SQLite suite); declare one explicitly.
+    monkeypatch.setattr(get_config(), "super_link_inspector_max_input_tokens", 229_376)
+    sessions, uid, pair, _binding = case
+    triple = (sessions, uid, pair)
+
+    _b, message_id = await _delivered(triple, issues=_issues("毛利率口径"))
+    await _patch_chain(
+        triple,
+        message_id,
+        revisions=3,
+        halted_reason="limit",
+        halted_at=datetime.now(UTC),
+    )
+    await _grant(triple, message_id)
+
+    # Each call opens its own session, so these are four real database
+    # transactions contending for the same space row lock.
+    results = await asyncio.gather(*[coordination.accept_feedback(message_id) for _ in range(4)])
+
+    assert len(set(results)) == 1 and results[0] is not None
+    run_id = results[0]
+    async with sessions() as session:
+        chain = await session.get(sl.SuperLinkCorrectionChain, (pair.space_id, message_id))
+        feedback = await session.get(sl.SuperLinkFeedback, message_id)
+        runs = await session.scalar(
+            select(func.count()).select_from(store.Run).where(store.Run.id == run_id)
+        )
+        outbox = await session.scalar(
+            select(func.count())
+            .select_from(store.RunDispatch)
+            .where(store.RunDispatch.run_id == run_id)
+        )
+        assert (runs, outbox) == (1, 1)
+        assert (feedback.run_id, feedback.held) == (run_id, False)
+        # One credit buys exactly one dispatch: revisions move once, the credit
+        # is spent once, and the threshold history is not rewritten.
+        assert (chain.correction_credits, chain.revisions) == (0, 4)
+        assert (chain.halted_reason, chain.halted_at) == (None, None)
+        assert chain.resumed_at is not None
+        resumed = chain.resumed_at
+
+    # A replay returns the queued Run and must not refresh the resume stamp.
+    await asyncio.sleep(0.05)
+    assert await coordination.accept_feedback(message_id) == run_id
+    async with sessions() as session:
+        chain = await session.get(sl.SuperLinkCorrectionChain, (pair.space_id, message_id))
+        assert chain.resumed_at == resumed
+        assert (chain.correction_credits, chain.revisions) == (0, 4)
+
+
+async def test_a_failed_enqueue_refunds_the_credit_on_postgres(case, monkeypatch):
+    """A rollback inside the dispatch transaction leaves the credit available."""
+    from server.config import get_config
+    from server.super_link import coordination
+    from tests.test_super_link_correction_chain import (
+        _delivered,
+        _grant,
+        _issues,
+        _patch_chain,
+    )
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    monkeypatch.setattr(get_config(), "super_link_inspector_max_input_tokens", 229_376)
+    sessions, uid, pair, _binding = case
+    triple = (sessions, uid, pair)
+
+    _b, message_id = await _delivered(triple, issues=_issues("毛利率口径"))
+    await _patch_chain(triple, message_id, revisions=3, halted_reason="limit")
+    await _grant(triple, message_id)
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(coordination, "enqueue_automatic", boom)
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await coordination.accept_feedback(message_id)
+
+    async with sessions() as session:
+        chain = await session.get(sl.SuperLinkCorrectionChain, (pair.space_id, message_id))
+        # Same transaction: nothing was charged, the credit survived, the halt
+        # history and the resume stamp are untouched, and no row was left behind.
+        assert (chain.correction_credits, chain.revisions, chain.halted_reason) == (1, 3, "limit")
+        assert chain.resumed_at is None
+        assert await session.get(sl.SuperLinkFeedback, message_id) is None
+        assert await session.scalar(select(func.count()).select_from(store.RunDispatch)) == 0
+
+
+async def test_chain_state_and_gate_survive_a_process_restart(case, monkeypatch):
+    """Cross-process read of persisted state; the rebuilt gate still refuses.
+
+    The child process only reads the database. This proves persistence and the
+    gate's behaviour after a fresh connection — **not** that a restarted API or
+    Worker resumes correctly; that recovery belongs to task 06.
+    """
+    from server.config import get_config
+    from server.super_link import coordination
+    from server.super_link.contracts import CollaborationError
+    from tests.test_super_link_correction_chain import (
+        _delivered,
+        _grant,
+        _issues,
+        _patch_chain,
+    )
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    monkeypatch.setattr(get_config(), "super_link_inspector_max_input_tokens", 229_376)
+    sessions, uid, pair, _binding = case
+    triple = (sessions, uid, pair)
+
+    _b, message_id = await _delivered(triple, issues=_issues("毛利率口径"))
+    await _patch_chain(
+        triple,
+        message_id,
+        revisions=3,
+        halted_reason="limit",
+        halted_at=datetime.now(UTC),
+    )
+    await _grant(triple, message_id)
+    run_id = await coordination.accept_feedback(message_id)
+    assert run_id is not None
+
+    # Close the pool first: the reader below runs in another process, so what it
+    # reports cannot come from this process's sessions or identity map.
+    await store.reset_engine()
+    state = _read_in_new_process(
+        _RESTART_READER,
+        str(pair.space_id),
+        str(message_id),
+        str(message_id),
+    )
+
+    assert state["revisions"] == 4
+    assert state["no_progress_streak"] == 0
+    assert state["halted_reason"] is None
+    assert state["halted_at"] is None
+    assert state["correction_credits"] == 0
+    assert state["resumed_at"] is not None
+    assert state["feedback_run_id"] == str(run_id)
+    assert (state["feedback_held"], state["feedback_error"]) == (False, None)
+    assert (state["runs"], state["outbox"]) == (1, 1)
+
+    # The restored fields are the gate's input, not just a display: the next
+    # correction in this chain is refused because revisions >= 3 and the credit
+    # is spent. This runs after the restart, so the refusal reads persisted state.
+    sessions = store.get_sessionmaker()
+    rebuilt = (sessions, uid, pair)
+    _b2, revision = await _delivered(rebuilt, revises=message_id, issues=_issues("毛利率口径"))
+    with pytest.raises(CollaborationError, match="correction_chain_halted"):
+        await coordination.accept_feedback(revision)
+    async with sessions() as session:
+        # Still exactly the one dispatch the credit bought.
+        assert await session.scalar(select(func.count()).select_from(store.RunDispatch)) == 1
+
+
+async def test_a_config_change_within_one_attempt_is_refused(case, monkeypatch):
+    """Same attempt: a smaller budget after measurement is a refusal, not a retarget."""
+    from server.config import get_config
+    from server.super_link import coordination, worker
+    from tests.test_super_link_correction_chain import _pending
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    sessions, uid, _pair, _binding = case
+    triple = (sessions, uid, _pair)
+    created = await store.create_llm_config(
+        user_id=uid,
+        name="pg-large",
+        base_url="http://127.0.0.1:8080/v1",
+        model="pg-large-reviewer",
+        api_key="sk-pg-large",
+        params={"max_input_tokens": 200_000},
+        is_default=True,
+    )
+    _b, message_id = await _pending(triple, body="Research")
+
+    def _must_not_call(**_kwargs):
+        raise AssertionError("a drifted attempt must not reach any model")
+
+    monkeypatch.setattr(worker, "AsyncOpenAI", _must_not_call)
+
+    async def inspector(envelope):
+        # The probe: the budgeted config shrinks after the measurement, before send.
+        await store.update_llm_config(
+            user_id=uid,
+            config_id=uuid.UUID(created["id"]),
+            params={"max_input_tokens": 10_000},
+        )
+        return await worker.model_inspection(uid, envelope)
+
+    await coordination.inspect_delivery(message_id, inspector, reviewer="pg-bound")
+
+    async with sessions() as session:
+        review = await session.get(sl.SuperLinkReview, message_id)
+        assert (review.verdict, review.failure_kind) == ("incomplete", "configuration")
+        assert review.explanation == "inspector_target_changed"
+        attempt = await session.get(sl.SuperLinkReviewAttempt, (message_id, 1))
+        # The snapshot still describes the config the budget was measured for.
+        assert attempt.model_snapshot["model"] == "pg-large-reviewer"
+        assert attempt.model_snapshot["review_input"]["budget_tokens"] == 192_000
+
+
+async def test_a_new_attempt_after_a_restart_re_resolves_the_config(case, monkeypatch):
+    """New attempt: re-resolve and re-measure; the old snapshot stays on disk."""
+    from server.config import get_config
+    from server.super_link import coordination
+    from tests.test_super_link_correction_chain import _pending
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    sessions, uid, _pair, _binding = case
+    triple = (sessions, uid, _pair)
+    created = await store.create_llm_config(
+        user_id=uid,
+        name="pg-large",
+        base_url="http://127.0.0.1:8080/v1",
+        model="pg-large-reviewer",
+        api_key="sk-pg-large",
+        params={"max_input_tokens": 200_000},
+        is_default=True,
+    )
+    _b, message_id = await _pending(triple, body="Research")
+
+    async def failing(envelope):
+        raise RuntimeError("provider down")
+
+    await coordination.inspect_delivery(message_id, failing, reviewer="pg-attempt-1")
+    async with sessions.begin() as session:
+        review = await session.get(sl.SuperLinkReview, message_id)
+        assert (review.verdict, review.failure_kind) == ("incomplete", "technical")
+        # The backoff is not what this test is about; make the retry due.
+        review.retry_at = None
+        first = await session.get(sl.SuperLinkReviewAttempt, (message_id, 1))
+        assert first.model_snapshot["review_input"]["budget_tokens"] == 192_000
+
+    await store.update_llm_config(
+        user_id=uid,
+        config_id=uuid.UUID(created["id"]),
+        model="pg-small-reviewer",
+        params={"max_input_tokens": 20_000},
+    )
+    await store.reset_engine()
+
+    # Attempt 1's snapshot is persisted, not remembered.
+    stored = _read_in_new_process(_ATTEMPT_READER, str(message_id))
+    assert stored["1"]["model"] == "pg-large-reviewer"
+    assert stored["1"]["review_input"]["budget_tokens"] == 192_000
+
+    async def passing(envelope):
+        return {"verdict": "pass", "explanation": "材料与正文一致"}
+
+    await coordination.inspect_delivery(message_id, passing, reviewer="pg-attempt-2")
+
+    sessions = store.get_sessionmaker()
+    async with sessions() as session:
+        second = await session.get(sl.SuperLinkReviewAttempt, (message_id, 2))
+        assert second is not None
+        # A new attempt re-resolves the current config and re-measures it...
+        assert second.model_snapshot["model"] == "pg-small-reviewer"
+        assert second.model_snapshot["review_input"]["budget_tokens"] == 12_000
+        # ...while the earlier attempt keeps the budget it was admitted on.
+        preserved = await session.get(sl.SuperLinkReviewAttempt, (message_id, 1))
+        assert preserved.model_snapshot["review_input"]["budget_tokens"] == 192_000
+
+
+# — 任务 04：独立迁移链与 sl_0010 存量升级 ————————————————————————
+
+
+async def test_the_optional_chain_head_is_sl_0010_in_this_harness(case):
+    """The harness must advance the Super-link chain, not only the main one.
+
+    ``pg_migrated`` runs ``server/alembic.ini``; the optional schema has its own
+    version table and its own chain (``server/super_link/alembic.ini``), so a
+    main-chain head says nothing about ``sl_0010``.
+    """
+    sessions, _uid, _pair, _binding = case
+    async with sessions() as session:
+        optional = await session.scalar(text("SELECT version_num FROM super_link_alembic_version"))
+        main = await session.scalar(text("SELECT version_num FROM alembic_version"))
+        has_column = await session.scalar(
+            text(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_name = 'super_link_correction_chains' "
+                "AND column_name = 'resumed_at'"
+            )
+        )
+
+    assert optional == "sl_0010_correction_resume"
+    assert has_column == 1
+    # Both chains exist side by side; neither stands in for the other.
+    assert main
+
+
+async def test_sl_0010_upgrades_existing_chain_rows_in_place(case, monkeypatch):
+    """An ``sl_0009`` deployment's rows survive the upgrade and gain no resume."""
+    from server.config import get_config
+    from server.super_link import coordination
+    from tests.test_super_link_correction_chain import (
+        _delivered,
+        _grant,
+        _issues,
+        _patch_chain,
+    )
+
+    monkeypatch.setattr(get_config(), "super_link_enabled", True)
+    monkeypatch.setattr(get_config(), "super_link_inspector_max_input_tokens", 229_376)
+    sessions, uid, pair, _binding = case
+    triple = (sessions, uid, pair)
+
+    _b, message_id = await _delivered(triple, issues=_issues("毛利率口径"))
+    await _patch_chain(
+        triple,
+        message_id,
+        revisions=2,
+        no_progress_streak=1,
+        halted_reason="no_progress",
+    )
+
+    migrate_optional("downgrade", "sl_0009_run_evidence_version")
+    try:
+        async with sessions() as session:
+            version = await session.scalar(
+                text("SELECT version_num FROM super_link_alembic_version")
+            )
+            columns = await session.scalar(
+                text(
+                    "SELECT count(*) FROM information_schema.columns "
+                    "WHERE table_name = 'super_link_correction_chains' "
+                    "AND column_name = 'resumed_at'"
+                )
+            )
+            # The row as an sl_0009 deployment has it: no column, data intact.
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT revisions, no_progress_streak, halted_reason "
+                        "FROM super_link_correction_chains WHERE root_message_id = :mid"
+                    ),
+                    {"mid": message_id},
+                )
+            ).one()
+        assert version == "sl_0009_run_evidence_version"
+        assert columns == 0
+        assert tuple(row) == (2, 1, "no_progress")
+    finally:
+        migrate_optional("upgrade", "head")
+
+    async with sessions() as session:
+        assert (
+            await session.scalar(text("SELECT version_num FROM super_link_alembic_version"))
+            == "sl_0010_correction_resume"
+        )
+        chain = await session.get(sl.SuperLinkCorrectionChain, (pair.space_id, message_id))
+        assert chain is not None
+        assert (chain.revisions, chain.no_progress_streak, chain.halted_reason) == (
+            2,
+            1,
+            "no_progress",
+        )
+        # A new nullable column never fabricates a resume for an existing chain.
+        assert chain.resumed_at is None
+
+    # The upgraded column is live: a real credit consumption writes it.
+    await _patch_chain(triple, message_id, revisions=3, halted_reason="limit")
+    await _grant(triple, message_id)
+    assert await coordination.accept_feedback(message_id) is not None
+    async with sessions() as session:
+        chain = await session.get(sl.SuperLinkCorrectionChain, (pair.space_id, message_id))
+        assert (chain.correction_credits, chain.revisions) == (0, 4)
+        assert chain.resumed_at is not None
+
+

@@ -79,6 +79,10 @@ async def _isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "monitor_streams_enabled", False)
     monkeypatch.setattr(cfg, "auto_enabled", False)
     monkeypatch.setattr(cfg, "super_link_enabled", False)
+    # The reviewer input budget needs a declared capacity; tests pin one so a
+    # missing knob cannot silently disable the guard. Tests that exercise the
+    # "capacity unknown" branch clear it themselves.
+    monkeypatch.setattr(cfg, "super_link_inspector_max_input_tokens", 229_376)
     saved_db = cfg.database_url
     saved_runs_root = cfg.runs_root
     saved_env = os.environ.get("SERVER_RUNS_ROOT")

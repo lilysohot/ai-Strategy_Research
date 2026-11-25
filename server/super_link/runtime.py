@@ -318,28 +318,49 @@ def _read_evidence(run_id: uuid.UUID, rel_path: str, digest: str) -> str:
         raise CollaborationError("evidence_not_utf8") from exc
 
 
-async def snapshot_evidence(
-    session: AsyncSession, message: sl.SuperLinkMessage, content: EvidenceDelivery
-) -> None:
-    """Snapshot registered final outputs into immutable delivery-owned text."""
+async def artifact_evidence_rows(
+    session: AsyncSession,
+    *,
+    message_id: uuid.UUID,
+    source_run_id: uuid.UUID,
+    content: EvidenceDelivery,
+) -> list[sl.SuperLinkEvidence]:
+    """Build (but do not persist) the v2 evidence rows for one delivery.
+
+    Separate from persisting so registration can measure the review input first;
+    a refusal then leaves no evidence row behind.
+    """
     if len({item.rel_path for item in content.artifacts}) != len(content.artifacts):
         raise CollaborationError("duplicate_evidence")
     for ref in content.artifacts:
-        artifact = await session.get(store.Artifact, (message.source_run_id, ref.rel_path))
+        artifact = await session.get(store.Artifact, (source_run_id, ref.rel_path))
         if artifact is None or artifact.sha256 != ref.sha256:
             raise CollaborationError("evidence_not_archived")
+    rows: list[sl.SuperLinkEvidence] = []
     for ref in content.artifacts:
-        text = await asyncio.to_thread(
-            _read_evidence, message.source_run_id, ref.rel_path, ref.sha256
-        )
-        session.add(
+        text = await asyncio.to_thread(_read_evidence, source_run_id, ref.rel_path, ref.sha256)
+        rows.append(
             sl.SuperLinkEvidence(
-                message_id=message.id,
+                message_id=message_id,
                 rel_path=ref.rel_path,
                 sha256=ref.sha256,
                 text=text,
             )
         )
+    return rows
+
+
+async def snapshot_evidence(
+    session: AsyncSession, message: sl.SuperLinkMessage, content: EvidenceDelivery
+) -> None:
+    """Snapshot registered final outputs into immutable delivery-owned text."""
+    for row in await artifact_evidence_rows(
+        session,
+        message_id=message.id,
+        source_run_id=message.source_run_id,
+        content=content,
+    ):
+        session.add(row)
 
 
 def _parse_source_time(value: Any) -> datetime | None:
@@ -373,10 +394,21 @@ def _read_package_item(
         os.close(parent)
 
 
-async def snapshot_package_evidence(
-    session: AsyncSession, message: sl.SuperLinkMessage, content: PackageDelivery
-) -> None:
-    """Write the five credibility columns from the manifest, in this transaction.
+async def package_evidence_parts(
+    session: AsyncSession,
+    *,
+    message_id: uuid.UUID,
+    space_id: uuid.UUID,
+    source_run_id: uuid.UUID,
+    goal_version: int,
+    content: PackageDelivery,
+) -> tuple[sl.SuperLinkEvidencePackage | None, list[sl.SuperLinkEvidence]]:
+    """Read, verify and size a v3 package without writing anything.
+
+    Returns ``(package, rows)`` ready to persist, or ``(None, [])`` for a
+    declaration that carries no package. Registration measures the review input
+    from these rows *before* the message exists, and hands the same rows to
+    ``snapshot_package_evidence`` so the files are read only once.
 
     Each item file is bounded (≤64KB) and digest-checked before its text is
     stored; the manifest is the only source of metadata, so a package directory
@@ -385,7 +417,7 @@ async def snapshot_package_evidence(
     ref = content.package
     if ref is None:
         # ``no_material_facts`` is legal and has nothing to snapshot.
-        return
+        return None, []
     # Lock the package row before reading its files: GC marks the same row
     # ``discarded`` under ``FOR UPDATE`` and deletes the directory after commit,
     # so without this lock a registration could commit ``registered`` against
@@ -393,15 +425,15 @@ async def snapshot_package_evidence(
     package = await session.get(sl.SuperLinkEvidencePackage, ref.package_id, with_for_update=True)
     if package is None:
         raise CollaborationError("package_not_found")
-    if package.space_id != message.space_id or package.source_run_id != message.source_run_id:
+    if package.space_id != space_id or package.source_run_id != source_run_id:
         raise CollaborationError("package_owner_mismatch")
     if package.state == "registered":
-        if package.message_id == message.id:
-            return
+        if package.message_id == message_id:
+            return None, []
         raise CollaborationError("package_not_current")
     if package.state != "fixed":
         raise CollaborationError("package_not_current")
-    if package.goal_version != message.goal_version:
+    if package.goal_version != goal_version:
         # A package prepared under an older goal cannot back a newer message.
         raise CollaborationError("package_not_current")
     if package.version != ref.package_version:
@@ -429,7 +461,7 @@ async def snapshot_package_evidence(
         file_name = item.get("file")
         if not isinstance(item_key, str) or not isinstance(file_name, str):
             raise CollaborationError("package_corrupt")
-        data = _read_package_item(message.source_run_id, package.id, file_name, 64_000)
+        data = _read_package_item(source_run_id, package.id, file_name, 64_000)
         if len(data) > 64_000 or sha256_bytes(data) != item.get("sha256"):
             raise CollaborationError("package_corrupt")
         try:
@@ -452,7 +484,7 @@ async def snapshot_package_evidence(
         scope = item.get("verification_scope")
         rows.append(
             sl.SuperLinkEvidence(
-                message_id=message.id,
+                message_id=message_id,
                 # A logical key, never a path: this column is not resolvable.
                 rel_path=f"package/{package.id}/{item_key}",
                 sha256=str(item.get("sha256")),
@@ -480,6 +512,31 @@ async def snapshot_package_evidence(
                 verification_scope_json=scope if isinstance(scope, list) else None,
             )
         )
+    return package, rows
+
+
+async def snapshot_package_evidence(
+    session: AsyncSession,
+    message: sl.SuperLinkMessage,
+    content: PackageDelivery,
+    *,
+    parts: tuple[sl.SuperLinkEvidencePackage | None, list[sl.SuperLinkEvidence]] | None = None,
+) -> None:
+    """Persist the credibility rows from the manifest, in this transaction.
+
+    ``parts`` lets registration reuse the rows it already read and measured, so a
+    reviewed package is never read twice and a refused one leaves no row.
+    """
+    package, rows = parts or await package_evidence_parts(
+        session,
+        message_id=message.id,
+        space_id=message.space_id,
+        source_run_id=message.source_run_id,
+        goal_version=message.goal_version,
+        content=content,
+    )
+    if package is None:
+        return
     session.add_all(rows)
     package.state = "registered"
     package.message_id = message.id

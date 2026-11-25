@@ -168,6 +168,10 @@ async def test_review_is_independent_and_only_admission_creates_run(case, verdic
     async def inspect(envelope):
         assert "PRIVATE" not in json.dumps(envelope)
         assert set(envelope) == {
+            # Task 04 froze two additions: the host clock the reviewer must
+            # reason about, and the evidence contract it is being shown.
+            "host_clock",
+            "evidence_contract",
             "goal",
             "goal_version",
             "message_id",
@@ -503,6 +507,15 @@ async def test_real_worker_registers_and_parent_publishes_after_exit(
         from server.super_link.worker import model_inspection
 
         monkeypatch.setattr(store, "resolve_user_llm_env", mock_credentials)
+        # The inspector binds its request to the model/budget resolved for the
+        # review, so the mock endpoint must be the deployment's own endpoint —
+        # not only a patched credential resolver.
+        from frontier_agent.infra.config import get_config as agent_config
+
+        agent = agent_config()
+        monkeypatch.setattr(agent, "openai_model", server.model)
+        monkeypatch.setattr(agent, "openai_base_url", server.base_url)
+        monkeypatch.setattr(agent, "openai_api_key", "sk-test")
 
         async def independent_inspect(envelope):
             return await model_inspection(uid, envelope)

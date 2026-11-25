@@ -324,6 +324,9 @@ class SuperLinkCorrectionChain(Base):
     )
     halted_reason: Mapped[str | None] = mapped_column(String(32))
     halted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set only when a credit actually bought a queued Run: it means "permitted
+    # to dispatch again", never "the revision succeeded".
+    resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

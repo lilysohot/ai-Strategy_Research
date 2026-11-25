@@ -14,6 +14,7 @@ import SuperLinkRunTerminal from '../components/SuperLinkRunTerminal.vue'
 import SuperLinkInspector from '../components/SuperLinkInspector.vue'
 import { runRoleState, type RunRole, type StudioRole } from '../superLink/researcher'
 import { inspectorState } from '../superLink/inspector'
+import { chainView, evidenceRows } from '../superLink/evidence'
 import { useAuthStore } from '../stores/auth'
 import { useSpaceSync } from '../superLink/useSpaceSync'
 
@@ -90,6 +91,9 @@ const roleInput = computed(() => current.value ? {
 const researcher = computed(() => roleInput.value ? runRoleState(roleInput.value, 'team') : null)
 const single = computed(() => roleInput.value ? runRoleState(roleInput.value, 'single') : null)
 const inspector = computed(() => current.value ? inspectorState({ space: current.value, deliveries: deliveries.value, stale: sync.value.stale, history: sync.value.history }) : null)
+/** Provenance and chain are derived, never re-labelled: an unknown status stays unknown. */
+const evidence = computed(() => evidenceRows(selected.value?.evidence))
+const chain = computed(() => chainView(selected.value?.correction_chain))
 // Retain ownership even when a refreshed snapshot drops an older selected run.
 const selectedRunRole = ref<RunRole | null>(null)
 const selectedRoleTitle = computed(() => selectedRunRole.value === 'team' ? '研究员' : '跟进员')
@@ -220,6 +224,36 @@ async function inspectDelivery(id: string) {
     if (ticket === detailEpoch && pageEpoch === epoch) selected.value = result
   } catch (e) { if (ticket === detailEpoch && pageEpoch === epoch) detailError.value = message(e) }
 }
+/**
+ * The drawer used to be a one-shot read: SSE refreshed the list but the open
+ * detail kept its old snapshot. Every accepted snapshot (registration, review,
+ * credit grant/consumption, dispatch) now re-reads the open delivery, so the
+ * chain and evidence blocks cannot contradict the list underneath them.
+ */
+let detailRefreshing = false
+async function refreshSelected() {
+  if (!deliveryOpen.value || !selected.value || detailRefreshing) return
+  const id = selected.value.message_id
+  const ticket = ++detailEpoch
+  const pageEpoch = epoch
+  detailRefreshing = true
+  try {
+    const result = await superLink.delivery(spaceId.value, id)
+    if (ticket === detailEpoch && pageEpoch === epoch && selected.value?.message_id === id) {
+      selected.value = result
+    }
+  } catch {
+    // Keep the last good detail; the list reports its own sync errors.
+  } finally {
+    detailRefreshing = false
+  }
+}
+watch(
+  () => sync.value.updatedAt,
+  () => {
+    void refreshSelected()
+  },
+)
 async function inspectRun(id: string, fromRole?: RunRole) {
   const ticket = ++runEpoch
   const pageEpoch = epoch
@@ -359,6 +393,26 @@ onUnmounted(() => { epoch++ })
         <p class="sl-muted">{{ selected.content?.requests_execution ? '请求接收方执行' : '信息交付，供后续读取' }}</p>
         <div class="sl-prose" v-html="renderMarkdown(selected.content?.body ?? '')" />
         <h3>旁路检查</h3><p class="sl-pre">{{ selected.inspection?.explanation ?? '尚未检查' }}</p>
+        <h3>证据来源</h3>
+        <p v-if="!evidence.length" class="sl-muted">此交付未绑定证据材料。正文摘要校验只说明内容未被改动，不代表事实已经核实。</p>
+        <template v-else>
+          <p class="sl-muted">{{ selected.evidence?.legend }}</p>
+          <ul>
+            <li v-for="item in evidence" :key="`${item.name}:${item.sha256}`">
+              <strong>{{ item.name }}</strong><small v-if="item.supports"> · 支持：{{ item.supports }}</small>
+              <p class="sl-muted">{{ item.source }}</p>
+              <p><span v-for="tag in item.attests" :key="tag" class="sl-pill">{{ tag }}</span></p>
+              <p>{{ item.verification.label }}<span class="sl-muted"> · {{ item.scope }}</span></p>
+            </li>
+          </ul>
+        </template>
+        <h3>补正链</h3>
+        <p v-if="!chain" class="sl-muted">无补正链记录（旧交付或尚未进入补正）。</p>
+        <template v-else>
+          <p>{{ chain.counters }}</p>
+          <p v-if="chain.haltedLine" class="sl-muted">{{ chain.haltedLine }}</p>
+          <p :class="{ 'sl-issue': chain.exhausted && !selected.correction_chain?.correction_credit_available }">{{ chain.creditLine }}</p>
+        </template>
         <p v-if="selected.feedback?.error" class="sl-issue">反馈跟进：{{ linkLabel(selected.feedback.error) }}</p>
         <p v-if="selected.correction?.handoff" :class="{ 'sl-issue': ['missing', 'registration_failed'].includes(selected.correction.handoff.outcome) }">
           补正交接：{{ handoffLabel(selected.correction.handoff.outcome) }}

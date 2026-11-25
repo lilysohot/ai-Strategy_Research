@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server import store
 from server.run_modes import pipeline_for_mode
-from server.super_link import events
+from server.super_link import events, review_input
 from server.super_link import models as sl
 from server.super_link.contracts import (
     CollaborationError,
@@ -191,11 +191,16 @@ async def register(
         return old
     message_id = uuid.uuid4()
     request_id = message_id
+    parent_review: sl.SuperLinkReview | None = None
     if revision_parent is not None:
-        review = await session.get(sl.SuperLinkReview, revision_parent.id)
-        if review is None or review.verdict not in {"block", "incomplete"} or review.lease_until:
+        parent_review = await session.get(sl.SuperLinkReview, revision_parent.id)
+        if (
+            parent_review is None
+            or parent_review.verdict not in {"block", "incomplete"}
+            or parent_review.lease_until
+        ):
             raise CollaborationError("revision_not_requested")
-        if review.failure_kind not in {"business", "validation", None}:
+        if parent_review.failure_kind not in {"business", "validation", None}:
             raise CollaborationError("technical_recovery_required")
         request_id = revision_parent.request_id
     if in_reply_to is not None:
@@ -227,6 +232,67 @@ async def register(
                 return prior
             raise CollaborationError("delivery_already_registered")
     _check_package_declaration(content)
+    # Reviewer input is bounded here, before anything is written: a delivery that
+    # cannot be reviewed inside the model's budget is refused deterministically
+    # instead of being accepted and found unreadable later. The preview uses the
+    # same assembly rule as the reviewer, so the measured string is the one the
+    # review would send — and a refusal leaves no message, no evidence row and no
+    # consumed package behind.
+    prepared_parts = None
+    preview_evidence: list[sl.SuperLinkEvidence] = []
+    if isinstance(content, EvidenceDelivery):
+        from server.super_link.runtime import artifact_evidence_rows
+
+        try:
+            preview_evidence = await artifact_evidence_rows(
+                session, message_id=message_id, source_run_id=run.id, content=content
+            )
+        except CollaborationError as exc:
+            # v2 may still snapshot at publication; the review-side guard measures
+            # the real rows once they exist.
+            if str(exc) != "evidence_not_archived":
+                raise
+    elif isinstance(content, PackageDelivery) and content.package is not None:
+        from server.super_link.runtime import package_evidence_parts
+
+        prepared_parts = await package_evidence_parts(
+            session,
+            message_id=message_id,
+            space_id=space.id,
+            source_run_id=run.id,
+            goal_version=space.goal_version,
+            content=content,
+        )
+        preview_evidence = prepared_parts[1]
+    preview_revision = None
+    if revision_parent is not None:
+        from server.super_link.coordination import _revision_inspection
+
+        preview_revision = review_input.revision_of(
+            revision_parent.id,
+            _revision_inspection(parent_review) if parent_review is not None else None,
+        )
+    # Undeclared or unusable capacity raises here: a deterministic refusal, not a
+    # delivery that would later prove unreviewable.
+    capacity = await review_input.resolve_capacity(session, binding.user_id)
+    review_input.check(
+        review_input.envelope(
+            host_clock=review_input.iso_utc(datetime.now(UTC)),
+            goal=space.goal,
+            goal_version=space.goal_version,
+            message_id=message_id,
+            content=content.model_dump(mode="json"),
+            evidence=review_input.evidence_items(preview_evidence),
+            task_basis=review_input.task_basis(run, sender, recipient),
+            revision=preview_revision,
+        ),
+        capacity,
+    )
+    # A revision inherits its chain root; a fresh delivery roots itself.
+    correction_root_id, revision_index = message_id, 0
+    if revision_parent is not None:
+        correction_root_id = revision_parent.correction_root_id or revision_parent.id
+        revision_index = revision_parent.revision_index + 1
     message = sl.SuperLinkMessage(
         id=message_id,
         space_id=space.id,
@@ -237,6 +303,8 @@ async def register(
         request_id=request_id,
         in_reply_to=in_reply_to,
         revises_message_id=revises_message_id,
+        correction_root_id=correction_root_id,
+        revision_index=revision_index,
         goal_version=space.goal_version,
         content_json=content.model_dump(mode="json"),
         content_sha256=digest,
@@ -258,10 +326,11 @@ async def register(
                 raise
     elif isinstance(content, PackageDelivery) and content.package is not None:
         # v3 snapshots never defer: the package was fixed before registration,
-        # so a missing or mismatched item is a hard failure here.
+        # so a missing or mismatched item is a hard failure here. Reuse the rows
+        # already read and measured by the budget preview.
         from server.super_link.runtime import snapshot_package_evidence
 
-        await snapshot_package_evidence(session, message, content)
+        await snapshot_package_evidence(session, message, content, parts=prepared_parts)
     await _stage_registered(session, message, sender=sender, run=run)
     return message
 

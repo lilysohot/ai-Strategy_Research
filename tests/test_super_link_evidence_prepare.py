@@ -526,3 +526,71 @@ async def test_oversized_source_is_rejected_as_source_too_large(monkeypatch):
     big.write_bytes(b"a" * (4 * 1024 * 1024 + 1))
     with pytest.raises(CollaborationError, match="source_too_large"):
         await _prepare(binding, uuid.uuid4(), [_selection("big.txt", quote="a")])
+
+
+def test_prepare_tool_vocabulary_matches_the_host_contract() -> None:
+    """The plugins layer repeats the host vocabularies; drift must fail here."""
+    from plugins.tools import super_link_prepare as tool
+    from server.super_link import evidence
+
+    assert tool._SOURCE_KINDS == evidence.SOURCE_KINDS
+    assert tool._MATERIAL_TYPES == evidence.MATERIAL_TYPES
+    assert tool._MODES == evidence.MODES
+    assert tool._DECLARATIONS == evidence.DECLARATIONS
+    assert tool._MAX_ITEMS == evidence.MAX_ITEMS
+    assert tool._MAX_NOTE_CHARS == evidence.MAX_NOTE_CHARS
+    assert tool._MAX_TITLE_CHARS == evidence.MAX_TITLE_CHARS
+    assert tool._MAX_SUPPORTS_CHARS == evidence.MAX_SUPPORTS_CHARS
+    assert tool._MAX_REF_CHARS == evidence.MAX_REF_CHARS
+    assert tool._CONTEXT_CHARS_MAX == evidence.EXCERPT_CONTEXT_MAX
+
+
+async def test_invented_vocabulary_is_refused_before_the_channel(monkeypatch) -> None:
+    """A guessed ``source_kind`` must not cost one of the six host attempts."""
+    from plugins.tools import super_link_prepare as tool
+
+    async def _unreachable(*_args, **_kwargs):
+        raise AssertionError("the channel must not be called for an invalid request")
+
+    monkeypatch.setattr(tool, "_call_channel", _unreachable)
+    answer = await tool.prepare_super_link_evidence.ainvoke(
+        {
+            "package_key": str(uuid.uuid4()),
+            "declaration": "materials_support",
+            "selections": [
+                {"source_kind": "url", "material_type": "news_article", "supports": "s"},
+            ],
+        }
+    )
+    assert json.loads(answer) == {"ok": False, "error": "invalid_selection"}
+
+
+async def test_valid_selection_still_reaches_the_channel(monkeypatch) -> None:
+    from plugins.tools import super_link_prepare as tool
+
+    captured: dict[str, object] = {}
+
+    async def _fake(operation, payload):
+        captured["operation"], captured["payload"] = operation, payload
+        return json.dumps({"ok": True, "package_id": str(uuid.uuid4())})
+
+    monkeypatch.setattr(tool, "_call_channel", _fake)
+    answer = await tool.prepare_super_link_evidence.ainvoke(
+        {
+            "package_key": str(uuid.uuid4()),
+            "declaration": "materials_support",
+            "selections": [
+                {
+                    "source_kind": "output",
+                    "material_type": "excerpt",
+                    "supports": "股价跌幅",
+                    "mode": "quote",
+                    "quote": "累计下跌近 33%",
+                    "ref": "report.md",
+                }
+            ],
+            "note": "支持正文第一条判断",
+        }
+    )
+    assert json.loads(answer)["ok"] is True
+    assert captured["operation"] == "prepare_evidence"

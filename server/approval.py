@@ -97,10 +97,23 @@ def assess_web_tool_risk(name: str, args: dict, cwd: str) -> ToolRisk:
         return risk
     if name in _WEB_AUTO_APPROVED_WATCH_TOOLS:
         return ToolRisk(RISK_SAFE, "trusted session monitoring channel", risk.target)
-    if name in {"register_super_link_delivery", "read_super_link_inbox"}:
-        # Registration only: parent-bound identity, no immediate publication or
-        # recipient execution. The tool rejects runs without the opt-in channel.
-        return ToolRisk(RISK_SAFE, "trusted collaboration registration channel", risk.target)
+    if name in {
+        "register_super_link_delivery",
+        "read_super_link_inbox",
+        "prepare_super_link_evidence",
+        "resolve_super_link_handoff",
+    }:
+        # Run-bound collaboration channels only. The host owns authorization,
+        # byte reads, digests, package quotas and the handoff decision contract,
+        # and every tool here refuses to run without the opt-in channel. None of
+        # them writes the host working tree or publishes anything on its own:
+        # preparation stages evidence inside the run's own outputs, registration
+        # still needs a clean exit plus archived continuity plus independent
+        # review, and a handoff decision is version-checked under a row lock.
+        # Leaving ``prepare_super_link_evidence`` behind the human gate made each
+        # v3 Run park for the full 300 s and then fail closed, so the model fell
+        # back to ``no_material_facts`` and the reviewer received no evidence.
+        return ToolRisk(RISK_SAFE, "trusted collaboration channel", risk.target)
     if name in _WEB_AUTO_APPROVED_READS:
         return ToolRisk(RISK_SAFE, "read-only lookup", risk.target)
     if name in _WEB_AUTO_APPROVED_MUTATIONS:

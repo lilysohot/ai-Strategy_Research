@@ -40,6 +40,44 @@ export interface LinkRun {
   dispatch: { status: string; error: string | null } | null
   handoff?: HandoffStatus | null
 }
+/** What a source tag actually proves; verifying bytes is not verifying the fact. */
+export interface DeliveryEvidenceItem {
+  name: string
+  sha256: string
+  material_type: string
+  source_kind: string
+  source_ref: string
+  attests: string[]
+  source_message_id: string | null
+  source_run_id: string | null
+  verification_status: string
+  verification_scope: Record<string, unknown> | null
+  locator: Record<string, unknown> | null
+  collected_at: string | null
+  source_time: string | null
+  source_time_unknown: boolean
+  supports: string | null
+}
+export interface DeliveryEvidence {
+  contract: string
+  items: DeliveryEvidenceItem[]
+  /** Fixed legend shared with the reviewer prompt; never reworded client-side. */
+  legend: string
+}
+export interface DeliveryCorrectionChain {
+  root_message_id: string
+  revisions: number
+  revision_limit: number
+  no_progress_streak: number
+  no_progress_limit: number
+  exhausted: boolean
+  halted_reason: string | null
+  halted_at: string | null
+  correction_credits: number
+  resumed_at: string | null
+  /** Frozen derivation: credits > 0 and exhausted. */
+  correction_credit_available: boolean
+}
 export interface Delivery {
   message_id: string; phase: string; sender_id: string; recipient_id: string
   request_id: string; revises_message_id: string | null; published_at: string | null
@@ -52,6 +90,9 @@ export interface Delivery {
   correction?: { review_number: number; run: LinkRun | null; handoff: HandoffStatus | null } | null
   revisions?: string[]
   attempts?: { number: number; verdict: string; explanation: string; started_at: string; finished_at: string | null; state?: 'running' | 'completed' | 'interrupted'; model_snapshot?: Record<string, unknown>; input?: Record<string, unknown>; failure_kind?: string | null }[]
+  /** Absent on older deliveries; render "no bound evidence", never "verified". */
+  evidence?: DeliveryEvidence | null
+  correction_chain?: DeliveryCorrectionChain | null
 }
 export interface ControlCommand {
   action: 'pause' | 'stop' | 'resume' | 'continue'; idempotency_key: string

@@ -117,6 +117,12 @@ async def _isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "monitor_streams_enabled", False)
     monkeypatch.setattr(cfg, "auto_enabled", False)
     monkeypatch.setattr(cfg, "super_link_enabled", False)
+    # The reviewer input budget needs a declared capacity. ``tests/conftest.py``
+    # pins one for the SQLite suite, but this fixture *replaces* that one, so the
+    # pin has to be repeated here or every registration in this directory fails
+    # with ``review_input_capacity_unknown``. Tests that exercise the unknown
+    # branch clear it themselves.
+    monkeypatch.setattr(cfg, "super_link_inspector_max_input_tokens", 229_376)
     # The PG override must retain the root fixture's file isolation too.
     monkeypatch.setattr(cfg, "runs_root", tmp_path / "runs")
     monkeypatch.setenv("SERVER_RUNS_ROOT", str(cfg.runs_root))
