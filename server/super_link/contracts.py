@@ -100,15 +100,25 @@ class EvidenceGap(BaseModel):
 
 
 class PackageDelivery(BaseModel):
-    """V3: body + at most one bounded host-prepared package + declaration."""
+    """V3: body + at most one bounded host-prepared package + declaration.
+
+    ``declaration`` states what the delivery claims about its own materials:
+
+    * ``materials_support`` — the body's conclusions are backed by the referenced
+      package; a package is required.
+    * ``independent_verification`` — the materials are independently checkable
+      receipts or originals, so every package item must be
+      ``tool_receipt_fragment`` or ``original``; a package is required.
+    * ``no_material_facts`` — the body asserts no fact that needs material
+      support and implies no evidence; the package may be omitted, and it must
+      not be used as a fallback after preparation fails.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     schema_version: Literal[3] = 3
     body: str = Field(min_length=1, max_length=64_000)
     requests_execution: bool = False
-    declaration: Literal[
-        "materials_support", "independent_verification", "no_material_facts"
-    ]
+    declaration: Literal["materials_support", "independent_verification", "no_material_facts"]
     package: EvidencePackageRef | None = None
     gaps: list[EvidenceGap] = Field(default_factory=list, max_length=4)
 
@@ -140,9 +150,7 @@ def parse_content(value: dict) -> Delivery:
 def content_digest(content: Delivery) -> str:
     # UUIDs (v3 package references) are canonicalised to their string form so the
     # same content always yields the same digest on registration and receipt.
-    payload = json.dumps(
-        content.model_dump(mode="json"), sort_keys=True, ensure_ascii=False
-    )
+    payload = json.dumps(content.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

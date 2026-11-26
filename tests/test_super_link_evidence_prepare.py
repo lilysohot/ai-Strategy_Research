@@ -145,16 +145,13 @@ async def test_paused_space_refuses_prepare_and_prepare_from_worker_without_writ
 
     async with sessions() as session:
         assert (
-            await session.scalar(select(func.count()).select_from(sl.SuperLinkEvidencePackage))
-            == 0
+            await session.scalar(select(func.count()).select_from(sl.SuperLinkEvidencePackage)) == 0
         )
         assert (
-            await session.scalar(select(func.count()).select_from(sl.SuperLinkPrepareAttempt))
-            == 0
+            await session.scalar(select(func.count()).select_from(sl.SuperLinkPrepareAttempt)) == 0
         )
         assert (
-            await session.scalar(select(func.count()).select_from(sl.SuperLinkPrepareBudget))
-            == 0
+            await session.scalar(select(func.count()).select_from(sl.SuperLinkPrepareBudget)) == 0
         )
         assert (
             await session.scalar(

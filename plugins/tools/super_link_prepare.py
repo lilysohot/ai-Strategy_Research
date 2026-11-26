@@ -24,16 +24,10 @@ from plugins.tools.super_link import _call_channel
 
 #: Keep in sync with ``SOURCE_KINDS`` / ``MATERIAL_TYPES`` / ``MODES`` /
 #: ``DECLARATIONS`` and the per-field limits in ``server/super_link/evidence.py``.
-_SOURCE_KINDS = frozenset(
-    {"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt"}
-)
-_MATERIAL_TYPES = frozenset(
-    {"original", "excerpt", "tool_receipt_fragment", "research_synthesis"}
-)
+_SOURCE_KINDS = frozenset({"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt"})
+_MATERIAL_TYPES = frozenset({"original", "excerpt", "tool_receipt_fragment", "research_synthesis"})
 _MODES = frozenset({"full", "quote"})
-_DECLARATIONS = frozenset(
-    {"materials_support", "independent_verification", "no_material_facts"}
-)
+_DECLARATIONS = frozenset({"materials_support", "independent_verification", "no_material_facts"})
 _MAX_ITEMS = 4
 _MAX_NOTE_CHARS = 500
 _MAX_TITLE_CHARS = 80

@@ -133,7 +133,8 @@ async def read_from_worker(run_id: uuid.UUID, payload: dict[str, Any]) -> dict[s
             }
             if message_id:
                 item.update(
-                    content=content.model_dump(), evidence=await evidence_for(session, message)
+                    content=content.model_dump(mode="json"),
+                    evidence=await evidence_for(session, message),
                 )
             else:
                 item["summary"] = content.body[:200]

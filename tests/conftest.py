@@ -79,6 +79,11 @@ async def _isolated_database(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "monitor_streams_enabled", False)
     monkeypatch.setattr(cfg, "auto_enabled", False)
     monkeypatch.setattr(cfg, "super_link_enabled", False)
+    # The delivery evidence contract is a deployment switch as well: pin the
+    # legacy default so a developer's .env (``contract=3``) cannot turn a v1/v2
+    # regression into a ``evidence_contract_required`` failure. v3 tests set the
+    # frozen version themselves before dispatching a Run.
+    monkeypatch.setattr(cfg, "super_link_evidence_contract", 0)
     # The reviewer input budget needs a declared capacity; tests pin one so a
     # missing knob cannot silently disable the guard. Tests that exercise the
     # "capacity unknown" branch clear it themselves.

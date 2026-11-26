@@ -328,7 +328,8 @@ class ApprovalObserver:
         del ctx  # unused; signature fixed by notify_tool_call
         if self.gate.closed:
             return ToolCallIntervention(
-                skip_with_result="[user rejected this tool call: run stopped]", skip_is_error=True,
+                skip_with_result="[user rejected this tool call: run stopped]",
+                skip_is_error=True,
             )
         name = str(tool_call.get("name", ""))
         args = tool_call.get("args", {}) or {}
@@ -337,7 +338,8 @@ class ApprovalObserver:
         # Hard deny: never reaches the user prompt — no decision can bypass it.
         if risk.level == RISK_DENY:
             return ToolCallIntervention(
-                skip_with_result=f"[blocked by safety policy: {risk.reason}]", skip_is_error=True,
+                skip_with_result=f"[blocked by safety policy: {risk.reason}]",
+                skip_is_error=True,
             )
         # Read-only, or already allowed for the rest of this run → no gate.
         if risk.level == RISK_SAFE or self.gate.is_allowed(name, args):
@@ -349,7 +351,8 @@ class ApprovalObserver:
         async with self.gate.confirmation_lock:
             if self.gate.closed:
                 return ToolCallIntervention(
-                    skip_with_result="[user rejected this tool call: run stopped]", skip_is_error=True,
+                    skip_with_result="[user rejected this tool call: run stopped]",
+                    skip_is_error=True,
                 )
             # A preceding approval may have granted this exact call/tool for
             # the rest of the Run while this member waited for the dialog slot.
@@ -376,8 +379,7 @@ class ApprovalObserver:
         self._publish("warning", detail=f"unattended run refused {name}: {reason}")
         return ToolCallIntervention(
             skip_with_result=(
-                f"[unattended run: {name} needs a human approval this run cannot "
-                f"obtain ({reason})]"
+                f"[unattended run: {name} needs a human approval this run cannot obtain ({reason})]"
             ),
             skip_is_error=True,
         )
@@ -399,7 +401,8 @@ class ApprovalObserver:
         if self.gate.closed:
             await self.gate.wait(approval_id, timeout=self.timeout)
             return ToolCallIntervention(
-                skip_with_result="[user rejected this tool call: run stopped]", skip_is_error=True,
+                skip_with_result="[user rejected this tool call: run stopped]",
+                skip_is_error=True,
             )
         self._publish(
             "approval_requested",
@@ -435,7 +438,8 @@ class ApprovalObserver:
                     skip_is_error=True,
                 )
             return ToolCallIntervention(
-                skip_with_result=f"[user rejected this {name} call — task stopped]", skip_is_error=True,
+                skip_with_result=f"[user rejected this {name} call — task stopped]",
+                skip_is_error=True,
             )
 
         # once | session_bash | session_all | persist → the call executes.

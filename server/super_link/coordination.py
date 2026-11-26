@@ -646,7 +646,7 @@ async def accept_delivery(message_id: uuid.UUID) -> uuid.UUID | None:
             "message_id": str(message.id),
             "request_id": str(message.request_id),
             "sender_id": str(message.sender_id),
-            "content": content.model_dump(),
+            "content": content.model_dump(mode="json"),
             "evidence": await evidence_for(session, message),
             "inspection": {"verdict": review.verdict, "explanation": review.explanation},
         }
