@@ -970,6 +970,7 @@ def _dedup_ref_result(
         tool_call_id=str(call.get("id") or f"call_{turn}_{ordinal}"),
         is_error=False,
         execution_status="dedup_ref",
+        execution_id=str(call.get("execution_id") or ""),
     )
 
 
@@ -985,6 +986,12 @@ async def _execute_tool_batch(
     executable: list[tuple[int, dict]] = []
     synthetic: list[tuple[int, ToolResult]] = []
     for idx, tc in enumerate(parsed_calls):
+        # Mint the execution identity BEFORE any observer sees the call. The
+        # model's ``id`` is message-correlation only: parsers may omit it or
+        # reuse one value across turns (e.g. ``qwen_tc_0``), so it cannot serve
+        # as a uniqueness key for budgets such as the handoff window.
+        if not tc.get("execution_id"):
+            tc = {**tc, "execution_id": f"exec_{turn}_{uuid.uuid4().hex[:16]}"}
         tcv = await notify_tool_call(obs, ctx, tc)
         if tcv.metadata_updates:
             metadata.update(tcv.metadata_updates)
@@ -996,6 +1003,7 @@ async def _execute_tool_batch(
                 result=tcv.skip_with_result, duration_ms=0,
                 tool_call_id=tc.get("id") or f"call_{turn}_{idx}", is_error=tcv.skip_is_error,
                 execution_status="skipped",
+                execution_id=str(tc.get("execution_id") or ""),
             )))
         else:
             executable.append((idx, tc))

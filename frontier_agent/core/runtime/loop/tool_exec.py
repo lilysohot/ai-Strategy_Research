@@ -272,6 +272,7 @@ async def execute_tools(
         name = call.get("name", "")
         args = call.get("args", {})
         tool_call_id = call.get("id") or f"call_{turn}_{count_offset + idx}"
+        execution_id = str(call.get("execution_id") or "")
         tool = tool_map.get(name)
         start = time.monotonic()
         started_at[idx] = start
@@ -288,6 +289,7 @@ async def execute_tools(
                 duration_ms=0,
                 tool_call_id=tool_call_id,
                 is_error=True,
+                execution_id=execution_id,
             )
 
         effective_timeout = _effective_tool_timeout(name, args, timeout)
@@ -346,6 +348,7 @@ async def execute_tools(
                         is_error=False,
                         interrupted=True,
                         execution_status="cancelled",
+                        execution_id=execution_id,
                     )
                 raw = await invoke_task
             else:
@@ -372,6 +375,7 @@ async def execute_tools(
                     if explicit_error is not None
                     else _tool_return_is_error(raw, result_str)
                 ),
+                execution_id=execution_id,
                 # If a report and a user message became ready in the same event
                 # loop tick, preserve the real report and still tell the loop
                 # to inject the already-claimed user message before its next
@@ -391,6 +395,7 @@ async def execute_tools(
                 tool_call_id=tool_call_id,
                 is_error=True,
                 interrupted=woke_for_interrupt,
+                execution_id=execution_id,
             )
         except Exception as exc:
             elapsed = int((time.monotonic() - start) * 1000)
@@ -402,6 +407,7 @@ async def execute_tools(
                 tool_call_id=tool_call_id,
                 is_error=True,
                 interrupted=woke_for_interrupt,
+                execution_id=execution_id,
             )
         finally:
             if interrupt_task is not None and not interrupt_task.done():

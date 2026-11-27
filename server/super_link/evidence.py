@@ -41,7 +41,9 @@ MAX_REF_CHARS = 500
 EXCERPT_CONTEXT_DEFAULT = 200
 EXCERPT_CONTEXT_MAX = 400
 
-SOURCE_KINDS = frozenset({"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt"})
+SOURCE_KINDS = frozenset(
+    {"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt", "market_receipt"}
+)
 MATERIAL_TYPES = frozenset({"original", "excerpt", "tool_receipt_fragment", "research_synthesis"})
 MODES = frozenset({"full", "quote"})
 DECLARATIONS = frozenset({"materials_support", "independent_verification", "no_material_facts"})
@@ -145,10 +147,19 @@ def normalize_selection(raw: dict[str, Any]) -> dict[str, Any]:
 
     material_type = raw.get("material_type")
     if material_type is None:
-        # A published member report is a synthesis unless the caller said otherwise.
-        material_type = "research_synthesis" if source_kind == "handoff" else "original"
+        # A published member report is a synthesis unless the caller said
+        # otherwise; a receipt has exactly one legal type, so default to it
+        # rather than defaulting to ``original`` and failing a conflict check.
+        if source_kind == "handoff":
+            material_type = "research_synthesis"
+        elif source_kind in {"corpus_receipt", "market_receipt"}:
+            material_type = "tool_receipt_fragment"
+        else:
+            material_type = "original"
     material_type = _enum(material_type, MATERIAL_TYPES)
-    if source_kind == "corpus_receipt" and material_type != "tool_receipt_fragment":
+    if source_kind in {"corpus_receipt", "market_receipt"} and (
+        material_type != "tool_receipt_fragment"
+    ):
         raise _fail("material_type_conflict")
     if source_kind == "output" and material_type == "tool_receipt_fragment":
         raise _fail("material_type_conflict")
@@ -174,6 +185,12 @@ def normalize_selection(raw: dict[str, Any]) -> dict[str, Any]:
                 datetime.strptime(source_time, "%Y-%m-%d")
             except ValueError as exc:
                 raise _fail("invalid_selection") from exc
+    if source_kind in {"corpus_receipt", "market_receipt"}:
+        # A receipt owns its point in time: the market ``as_of``, or the corpus
+        # publication date the host recorded. A declared value would let a
+        # filename guess or a range endpoint become the packaged date (F04), so
+        # it is dropped rather than carried as a fallback.
+        source_time = None
 
     return {
         "source_kind": source_kind,
@@ -308,6 +325,11 @@ class SourceMaterial:
     # A corpus receipt already carries its own coordinates; the stored window is
     # the receipt's quote, so it must not be re-located by character search.
     locator_override: dict[str, Any] | None = None
+    #: Host-derived point in time (``YYYY-MM-DD`` or ``unknown``). When set it
+    #: overrides the selection's ``source_time``: a receipt's ``as_of`` is the
+    #: only defensible time, and the model must not substitute a file mtime or a
+    #: range endpoint for it.
+    source_time: str | None = None
 
 
 @dataclass(frozen=True)
@@ -406,6 +428,11 @@ def build_item(
     item_sha = sha256_bytes(stored)
     key = _item_key(selection, item_sha)
     label = selection["title"] or material.label
+    # A host-derived time wins: the receipt's ``as_of`` is the only defensible
+    # point in time, and a model-supplied date must not silently replace it.
+    source_time = (
+        material.source_time if material.source_time is not None else selection["source_time"]
+    )
 
     meta: dict[str, Any] = {
         "item_key": key,
@@ -431,8 +458,8 @@ def build_item(
         ),
         "locator": locator,
         "collected_at": None,
-        "source_time": selection["source_time"],
-        "source_time_unknown": selection["source_time"] in {None, "unknown"},
+        "source_time": source_time,
+        "source_time_unknown": source_time in {None, "unknown"},
         "supports": selection["supports"],
         "index": index,
     }

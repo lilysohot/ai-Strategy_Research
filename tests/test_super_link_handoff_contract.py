@@ -397,7 +397,8 @@ async def test_plain_text_finish_can_open_handoff_when_no_member_work_is_needed(
     try:
         iv = await TeamDeliveryObserver(delivery_run[1]).on_before_llm(turn_context())
         assert "register_super_link_delivery" in iv.allowed_tool_names
-        assert c.attempts == 1
+        # Opening the window spends a prompt, not a registration attempt.
+        assert c.prompts == 1 and c.attempts == 0
     finally:
         reset_current_execution_scope(token)
 
@@ -440,6 +441,6 @@ async def test_unassessed_collected_work_keeps_research_freedom_until_finish_req
         ctx.turn += 1
         iv = await observer.on_before_llm(ctx)
         assert "register_super_link_delivery" in iv.allowed_tool_names
-        assert c.attempts == 1
+        assert c.prompts == 1 and c.attempts == 0
     finally:
         reset_current_execution_scope(token)

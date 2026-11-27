@@ -61,6 +61,7 @@ class BareTextFinalizeObserver(BaseObserver):
 
     def __init__(self) -> None:
         self._readability_repair_offered = False
+        self._tool_text_correction_offered = False
 
     async def on_llm_response(self, ctx: TurnContext) -> Intervention | None:
         if ctx.tool_calls:
@@ -74,15 +75,47 @@ class BareTextFinalizeObserver(BaseObserver):
             # Nothing said and no tool — let the loop's no-tool recovery nudge.
             return None
 
-        from workflows._shared.handoff import current_handoff
+        from workflows._shared.handoff import (
+            current_handoff,
+            tool_text_guidance,
+            unresolved_tool_text,
+        )
         from workflows.agent_team.handoff import settle_bare_text_handoff
 
         handoff = current_handoff()
+        if handoff is not None and (
+            handoff.corrected_this_response(ctx) or handoff.prompted_this_response(ctx)
+        ):
+            # ``HandoffObserver`` already answered *this reply* — with the single
+            # protocol correction or with a reminder. Accepting the body here
+            # would either record unexecuted markup as the deliverable or settle
+            # while the handoff is still pending (``handoff_dispositions`` would
+            # refuse with ``handoff_pending``). The check is per reply, not per
+            # turn: the kernel rolls ``turn`` back for ``continue_to_next_turn``.
+            return Intervention(continue_to_next_turn=True)
+        if handoff is None:
+            leaked = unresolved_tool_text(text)
+            if leaked is not None and not self._tool_text_correction_offered:
+                # No handoff contract to hold the counter; this Run still must
+                # not publish a receipt for a call that never ran.
+                self._tool_text_correction_offered = True
+                return Intervention(
+                    continue_to_next_turn=True,
+                    inject_messages=[tool_text_guidance(leaked)],
+                )
         if handoff is not None and not handoff.resolved:
-            if handoff.can_retry(ctx):
+            # Prompts are bounded separately from real register/resolve requests,
+            # so a bare-text nudge never spends the registration budget. A
+            # reminder is issued once per reply and capped by
+            # ``MAX_HANDOFF_PROMPTS``; only when those are truly spent does this
+            # body fall through to the bounded ``blocked + gap`` close below.
+            if handoff.claim_new_prompt(ctx):
                 handoff.requested = True
                 return Intervention(continue_to_next_turn=True)
-            handoff.exhausted = True
+            # Reminders are spent, not the window: a register/resolve that
+            # arrives later is still accepted.
+            if not handoff.window_open(ctx):
+                handoff.exhausted = True
 
         # A truncated body is an UNFINISHED CANDIDATE, never a publication.
         # This must precede the gate and the last-turn bypass: even with every

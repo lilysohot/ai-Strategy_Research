@@ -2,14 +2,33 @@
 
 | 项 | 内容 |
 |---|---|
-| 版本 / 日期 | v0.7 · 2026-11-25（v0.1 初版；v0.2 补齐恢复 Run 的 v3 准备链路并拆开"能力冻结/幂等"；v0.3 增加 §7 核销分界；v0.4 按真实完成工具修正施工项 6 的口径；v0.5 补 Single、`space_paused`、声明分支三项确定性断言；v0.6 核销正文、超时/取消与关闭窗口定向边界；v0.7 核销普通模式内核/Web 接线基线与任务 03 代码阶段收口） |
-| 状态 | **任务 03 代码层定向核销完成，仍待阶段收口。** 版本兼容、普通基线、恢复复用及后续正文/关闭路径、历史接线见 §7—§9。真实模型端到端未完成。2026-11-25 当前环境已修复至 `sl_0009` 并重启 API；该环境操作独立记录，不作为本矩阵的端测通过证据。 |
+| 版本 / 日期 | v0.8 · 2026-11-27（增补真实失败与任务 03 重开）；v0.7 · 2026-11-25（v0.1 初版；v0.2 补齐恢复 Run 的 v3 准备链路并拆开"能力冻结/幂等"；v0.3 增加 §7 核销分界；v0.4 按真实完成工具修正施工项 6 的口径；v0.5 补 Single、`space_paused`、声明分支三项确定性断言；v0.6 核销正文、超时/取消与关闭窗口定向边界；v0.7 核销普通模式内核/Web 接线基线与任务 03 代码阶段收口） |
+| 状态 | **2026-11-27 任务 03 因真实交付失败重开，当前未完成。** 既有版本兼容、普通基线、恢复及关闭路径定向证据保留，不能推导出多轮准备后的首次登记可达。修复清单与新验收见下方；历史环境操作不作为端测通过证据。 |
 | 范围 | 正式交付的 v3 证据契约：能力版本在派发时冻结、登记输入校验、四类 Run 的工具与提示词面、恢复 Run 的复用语义 |
 | 不在范围 | 真实模型端到端表现、SSE 可见输出（见 [基础通信计划](super-link-communication-foundation.md) §20）、业务库迁移与上线 |
 | 相关代码 | `server/super_link/{runtime,bridge,service,contracts,management}.py`、`server/worker.py`、`server/orchestrator.py`、`workflows/_shared/handoff*.py`、`plugins/tools/super_link*.py` |
 
 本文件只记录**可复跑的断言与命令**。每个格子要么指向已通过的测试，要么在 §5 明确标为未覆盖，
 不用"已实现"代替"已验收"。
+
+2026-11-27 增补：space `97d8435f-2cad-46bb-96b6-f496579691a0` 的 Single 正常结束但未登记，
+两轮准备耗尽交接窗口的控制器序列已本地复现。F02 窗口计数已实施并通过定向回归
+（`tests/test_handoff_controller.py`，63 passed；三轮探针已修：提示耗尽不关窗、
+计数移到 `on_tool_result` 实际执行边界、执行身份改由内核 `execution_id` 提供）；
+F01 `market_receipt` 读取器与
+F03 伪工具文本纠正已实施并通过定向回归（同一文件 80 passed；F03 用现场第 14 轮 content
+证明纯文本标记不执行、不伪造回执，改为一次有界协议纠正；真实循环 + 真实任务板 +
+真实收尾下，标记 → 持续纯文本在 8 次调用内以 `blocked + gap` 收尾，`handoff_pending`
+不再抛出，真实纯文本仍走原交接门禁）；**F03 已经用户复核核销为代码层完成**
+（控制器/真实收尾/Team 原子交付/收据读取 127 passed）。
+F04 正在推进：日期权威部分已实施（回执时点由宿主决定，回执类来源不再接受模型声明日期，
+语料仅在 `reviewed_metadata`/`admission` basis 下取值，其余 `unknown`，
+见 `tests/test_source_time_authority.py` 10 例）；包—登记行—envelope—页面四层一致性
+仍需一次真实新包运行，单条语料 verified 的范围呈现归 F05 验证。
+真实 Single→Team 闭环仍未验证。
+见 [诊断与 F01—F06 施工指导](../../.scratch/super-link-evidence-delivery/issues/20261127-single-evidence-handoff-window.md)
+及 [补验映射](../../.scratch/super-link-evidence-delivery/acceptance-map.md)。
+现有成功登记测试不覆盖此序列；不能继续引用本矩阵声明任务 03 或 Single→Team 真实闭环完成。
 
 ## 1. 四类 Run 的判定
 

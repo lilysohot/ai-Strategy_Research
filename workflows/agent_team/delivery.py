@@ -277,7 +277,12 @@ async def deliver_answer(
     if scope is None or SWARM_SCOPE_KEY not in scope.metadata or in_planning(scope.task_id):
         raise ValueError("Final delivery requires an executing team coordinator")
     handoff = current_handoff()
-    if handoff is not None and not handoff.resolved and not handoff.exhausted:
+    if (
+        handoff is not None
+        and not handoff.resolved
+        and not handoff.exhausted
+        and not handoff.prompts_exhausted
+    ):
         raise ValueError("handoff_pending: formal delivery requires a host-confirmed outcome")
     candidate = scope.metadata.get(_CANDIDATE_KEY)
     candidate = candidate if isinstance(candidate, dict) else None

@@ -201,6 +201,11 @@ class ToolResult:
     #: setup). Kept apart from ``duration_ms`` so a call that looks like it hung
     #: can be attributed to pre-execution wait instead of execution time.
     queued_ms: int = 0
+    #: Per-execution identity assigned by the loop BEFORE observer hooks run.
+    #: ``tool_call_id`` is the model's id and may be missing or reused across
+    #: turns by some parsers; it must stay attached to the message pair, so it
+    #: cannot double as a uniqueness key for budgets.
+    execution_id: str = ""
 
     def __post_init__(self) -> None:
         if self.execution_status is None or (self.is_error and self.execution_status == "succeeded"):

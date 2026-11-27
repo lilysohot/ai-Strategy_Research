@@ -1,4 +1,4 @@
-"""Bounded reads of the six source kinds a delivery may cite.
+"""Bounded reads of the seven source kinds a delivery may cite.
 
 Every reader answers one question - "what bytes did the host authorize for this
 selection, and what can it attest about them?" - and returns a
@@ -21,6 +21,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,11 +36,16 @@ from server.super_link.evidence import (
 HANDOFF_PREFIX = "/outputs/scratch/handoffs/"
 INHERITED_PREFIX = "/inputs/history/"
 MAX_SCAN_BYTES = 4 * 1024 * 1024
+#: ``mode=full`` on a market receipt is meant for a snapshot, not a whole price
+#: series. Above this the caller must use ``mode=quote``; silent truncation would
+#: make the digest describe something the reviewer never sees.
+MAX_MARKET_RECEIPT_FULL_BYTES = 8_192
 
 #: ``detail.reason`` values are frozen (contracts §6.1); callers may only branch
 #: on these, so a reader never invents a new phrase.
 REASON_WEB = "web_receipt_unavailable"
-REASON_WATCH = "watch_receipt_unavailable"
+REASON_MARKET_KIND = "market_receipt_requires_own_kind"
+REASON_RECEIPT_QUOTE = "receipt_requires_quote"
 REASON_ARCHIVED = "archived_row_absent"
 REASON_OWNED = "owned_delivery_authorization_undefined"
 REASON_RECOVERY = "recovery_evidence_absent"
@@ -358,6 +364,15 @@ def _read_inherited(selection: dict[str, Any], state: SourceState) -> SourceMate
 _CORPUS_TOOL_REF = re.compile(r"(ce|cpage|cmeta):([0-9a-f]{32})")
 _CORPUS_SEARCH_REF = re.compile(r"eref:([0-9a-f]{64}):(0|[1-9][0-9]{0,3})")
 
+_MARKET_REF = re.compile(r"(mref|wref):([0-9a-f]{32})")
+#: A prefix is not a credential: ``mref`` may only be backed by a market-data
+#: tool and ``wref`` only by the watch snapshot. A shared tool allowlist would
+#: let one authenticate the other.
+_MARKET_TOOLS = {
+    "mref": frozenset({"market_quote", "market_history"}),
+    "wref": frozenset({"get_watch_targets"}),
+}
+
 
 def _read_receipt_bytes(state: SourceState, subdir: str, name: str, limit: int) -> bytes:
     state.check_cancelled()
@@ -382,6 +397,12 @@ def _read_corpus_receipt(selection: dict[str, Any], state: SourceState) -> Sourc
     from plugins.corpus.tool_refs import ToolReferenceError
 
     ref = selection["ref"] or ""
+    if _MARKET_REF.fullmatch(ref):
+        # The bytes exist, just not under this kind. Name the right kind once
+        # instead of letting the model keep relabelling the same ref.
+        raise _fail("source_not_supported", REASON_MARKET_KIND)
+    if ref.startswith(("http://", "https://", "web:", "web_ref:")):
+        raise _fail("source_not_supported", REASON_WEB)
     if (tool_match := _CORPUS_TOOL_REF.fullmatch(ref)) is not None:
         raw = _read_receipt_bytes(state, "tool-refs", tool_match[2] + ".json", 1_000_000)
         try:
@@ -424,6 +445,118 @@ def _read_corpus_receipt(selection: dict[str, Any], state: SourceState) -> Sourc
         attests=("tool_receipt",),
         source_sha256=sha256_bytes(data),
         locator_override=locator,
+        # An excerpt receipt carries no date unless the corpus recorded one.
+        source_time=_corpus_source_time(value),
+    )
+
+
+def _read_market_bytes(state: SourceState, name: str) -> bytes:
+    """Read one host-written receipt from this Run's ``run/market`` directory."""
+    state.check_cancelled()
+    try:
+        parent = safe_fs.open_chain(state.trees.run_dir, ("run", "market"))
+    except OSError as exc:
+        raise _fail("source_not_found") from exc
+    try:
+        raw = safe_fs.read_child(parent, name, MAX_SCAN_BYTES)
+    except OSError as exc:
+        # Includes a symlinked receipt: the reader never follows links.
+        raise _fail("source_not_found") from exc
+    finally:
+        os.close(parent)
+    if len(raw) > MAX_SCAN_BYTES:
+        raise _fail("source_too_large")
+    state.scan.charge(len(raw))
+    state.check_cancelled()
+    return raw
+
+
+def _corpus_source_time(value: dict[str, Any]) -> str:
+    """The publication date a corpus receipt recorded, or ``unknown``.
+
+    Only a reviewed/admission date is a publication date; a filename guess is
+    not (``PUBLICATION_BASES``), and a model declaration never is. The receipt
+    omits the field entirely today, so every excerpt reads ``unknown`` unless a
+    writer recorded one — an honest gap rather than a reconstructed date.
+    """
+    from plugins.corpus.publication_dates import PUBLICATION_BASES
+
+    published = value.get("published")
+    if value.get("published_basis") not in PUBLICATION_BASES or not isinstance(published, str):
+        return "unknown"
+    candidate = published.strip()[:10]
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return "unknown"
+    return candidate
+
+
+def _receipt_source_time(as_of: Any) -> str:
+    """``as_of`` -> ``YYYY-MM-DD`` or ``unknown``; never a file/range guess."""
+    if not isinstance(as_of, str) or not as_of.strip():
+        return "unknown"
+    candidate = as_of.strip()[:10]
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return "unknown"
+    return candidate
+
+
+def _read_market_receipt(selection: dict[str, Any], state: SourceState) -> SourceMaterial:
+    """Resolve ``mref:``/``wref:`` to the bytes the host wrote for this Run.
+
+    The receipt is host-produced and run-scoped; the ref is a lookup key here,
+    never a path. The digest is recomputed with the writer's exact
+    canonicalisation, so a partial write or a hand-edited result is refused.
+    """
+    ref = selection["ref"] or ""
+    match = _MARKET_REF.fullmatch(ref)
+    if match is None:
+        raise _fail("source_not_found")
+    prefix, key = match[1], match[2]
+    raw = _read_market_bytes(state, f"{key}.json")
+    # A broken encoding and a broken document are different failures: the frozen
+    # contract names ``source_not_utf8``, so neither may collapse into "missing".
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise _fail("source_not_utf8") from exc
+    try:
+        payload = json.loads(text)
+    except ValueError as exc:
+        raise _fail("source_not_found") from exc
+    if not isinstance(payload, dict):
+        raise _fail("source_not_found")
+    receipt = payload.get("receipt")
+    result = payload.get("result")
+    if not isinstance(receipt, dict) or not isinstance(result, dict):
+        raise _fail("source_not_found")
+    tool = receipt.get("tool")
+    allowed = _MARKET_TOOLS[prefix]
+    # ``tool`` is attacker-shaped (hand-edited receipt): require a string before
+    # the allowlist lookup, or a JSON list raises ``TypeError`` instead of a code.
+    if receipt.get("ref") != ref or not isinstance(tool, str) or tool not in allowed:
+        raise _fail("source_not_found")
+    symbols = receipt.get("symbols")
+    if not isinstance(symbols, list) or not all(isinstance(item, str) for item in symbols):
+        raise _fail("source_not_found")
+
+    # Same canonical form as ``plugins/market/evidence.py::_record``.
+    text = json.dumps(result, ensure_ascii=False, sort_keys=True)
+    data = text.encode("utf-8")
+    if receipt.get("sha256") != sha256_bytes(data):
+        raise _fail("source_digest_mismatch")
+    if selection["mode"] == "full" and len(data) > MAX_MARKET_RECEIPT_FULL_BYTES:
+        raise _fail("source_too_large", REASON_RECEIPT_QUOTE)
+    return SourceMaterial(
+        ref=ref,
+        label=f"market:{tool}",
+        data=data,
+        attests=("tool_receipt",),
+        source_sha256=sha256_bytes(data),
+        source_time=_receipt_source_time(receipt.get("as_of")),
     )
 
 
@@ -434,6 +567,7 @@ _READERS = {
     "recovery": _read_recovery,
     "inherited": _read_inherited,
     "corpus_receipt": _read_corpus_receipt,
+    "market_receipt": _read_market_receipt,
 }
 
 

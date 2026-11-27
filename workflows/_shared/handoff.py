@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
+import weakref
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
@@ -41,6 +44,91 @@ RESOLVED = frozenset({"not_required", "registered", "ended", "objection_recorded
 #: Preparation refusals that make "prepare again" pointless. Budget and pause are
 #: termination conditions, not invitations to retry with a different selection.
 PREPARE_BLOCKING_ERRORS = frozenset({"prepare_budget_exhausted", "space_paused"})
+#: Tools whose invocation is a *real* handoff request. Only these spend the
+#: registration budget; an offered window, a source read or a refused tool does
+#: not (field Run 4a2e4c84 closed its window after two such non-requests).
+_REGISTRATION_TOOLS = frozenset({"register_super_link_delivery", "resolve_super_link_handoff"})
+#: How many real register/resolve requests one Run may issue before the window
+#: closes with an unconfirmed delivery.
+MAX_REGISTRATION_ATTEMPTS = 2
+#: Injected "handoff pending" prompts are bounded separately. The value mirrors
+#: the host's MAX_PREPARE_ATTEMPTS_PER_RUN: moving the counter to the request
+#: boundary must not let a Run dither through the whole turn budget.
+MAX_HANDOFF_PROMPTS = 6
+#: How many times a Run is told its tool-call markup was written as prose. One
+#: attempt is enough to establish the protocol or name an unavailable action; a
+#: second identical nudge only spends turns, and this counter is deliberately
+#: independent of prompts and registration attempts.
+MAX_TOOL_TEXT_CORRECTIONS = 1
+
+#: Field Run 4a2e4c84, turn 14: the model answered with
+#: ``<create_file><path>…</path><data>…</data></create_file>`` and
+#: ``tool_calls=[]``. Nothing in this repository executes that markup — the
+#: kernel dispatches only parsed calls — but the unfinished turn must not be
+#: read as "the file exists" or as the Run's final answer.
+_TOOL_TEXT_GUIDANCE = (
+    "Your previous reply wrote tool-call markup as plain text (for example "
+    "`<{name}>`). No such call was executed: no file, receipt or other side "
+    "effect was produced, and no result may be claimed for it. If the action is "
+    "still needed, re-issue it as a native tool call with complete arguments. "
+    "If it cannot be executed in this Run, do not restate it as done: use the "
+    "handoff tools to close the handoff, or state the gap explicitly."
+)
+#: Fenced and inline code are documentation, not intent: a model explaining the
+#: protocol (``Use the <tool_call> tag``) must not be told its example was a
+#: failed call.
+_FENCED_BLOCK_RE = re.compile(r"(```[^\n]*\n[\s\S]*?```|~~~[^\n]*\n[\s\S]*?~~~)")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+#: Envelope tags that carry a call or a receipt. A bare opening tag is prose
+#: about the protocol; only a closed block expresses a call.
+_TOOL_ENVELOPE_TAGS = frozenset({"tool_call", "tool_response", "tool_result"})
+_FUNCTION_TAG = "function"
+_OPEN_TAG_RE = re.compile(r"<\s*([A-Za-z_][A-Za-z0-9_]*)\b[^>]*>")
+
+
+@lru_cache(maxsize=1)
+def _builtin_tool_names() -> frozenset[str]:
+    from plugins.tools import get_builtin_tools
+
+    return frozenset(get_builtin_tools())
+
+
+def unresolved_tool_text(text: str) -> str | None:
+    """Name the tool whose call was written as prose, or ``None``.
+
+    Detection is deliberately narrow, because the alternative — withholding
+    every no-tool turn — would turn a formatting slip into a lost answer. Only
+    a *closed* block counts, and code spans are documentation: a bare
+    ``<tool_call>`` mention, an unclosed literal, or a fenced example is prose.
+    """
+    if not text or "<" not in text:
+        return None
+    names = _builtin_tool_names()
+    prose = "".join(
+        part for index, part in enumerate(_FENCED_BLOCK_RE.split(text)) if index % 2 == 0
+    )
+    prose = _INLINE_CODE_RE.sub(" ", prose)
+    lowered = prose.lower()
+    for match in _OPEN_TAG_RE.finditer(prose):
+        name = match.group(1)
+        lowered_name = name.lower()
+        rest = lowered[match.end() :]
+        if lowered_name == _FUNCTION_TAG:
+            # ``<function=name><parameter=…>`` is the call form; ``<function>``
+            # alone is a word wrapped in angle brackets.
+            if "=" in match.group(0) and "</function>" in rest:
+                return name
+            continue
+        if f"</{lowered_name}>" not in rest:
+            continue
+        if lowered_name in _TOOL_ENVELOPE_TAGS or name in names:
+            return name
+    return None
+
+
+def tool_text_guidance(name: str) -> str:
+    """The single correction message, shared by the handoff and team observers."""
+    return _TOOL_TEXT_GUIDANCE.format(name=name)
 
 
 class HandoffContract(BaseModel):
@@ -163,14 +251,39 @@ class HandoffController:
         #: completion condition mentions preparation at all, never the live setting.
         self.evidence_version = max(0, int(evidence_version or 0))
         self.requested = False
+        #: Real register/resolve requests issued by this Run. Prompts, reads and
+        #: refused tools never increment it (F02, 2026-11-27).
         self.attempts = 0
+        #: Injected handoff prompts, bounded independently of the requests.
+        self.prompts = 0
         self.exhausted = False
+        #: Bounded protocol corrections issued for tool markup written as prose.
+        #: Independent of prompts and registration attempts: a formatting slip
+        #: must not close the window or spend the delivery budget (F03).
+        self.tool_text_corrections = 0
+        #: The response that already consumed the correction. This is a *response*
+        #: identity, not a turn: the kernel rolls ``turn`` back for
+        #: ``continue_to_next_turn``, so several responses share one turn number
+        #: and keying on it kept every later reply in the correction branch.
+        self._corrected_response: weakref.ReferenceType[Any] | None = None
+        #: The reply that already received a handoff reminder, for the same
+        #: reason: the turn number cannot identify a reply.
+        self._prompted_response: weakref.ReferenceType[Any] | None = None
         #: Set when the host refused preparation for budget/pause. The window then
         #: stops offering the tool, so a plan cannot loop on a dead operation.
         self.prepare_blocked: str | None = None
         self.deadline: float | None = None
         self._poll_turn: int | None = None
         self._offer_turn: int | None = None
+        self._prompt_turn: int | None = None
+        #: Execution identities already charged, so one request seen by several
+        #: callbacks cannot spend the budget twice. Keys are the loop-minted
+        #: ``execution_id``, never the model's per-message ``tool_call_id``.
+        self._charged_executions: set[str] = set()
+        #: Executions reserved at ``on_tool_call`` for the same-batch cap. A
+        #: result that was skipped/cancelled is refunded instead of charged,
+        #: because a request another observer refused never reached the host.
+        self._reserved_executions: set[str] = set()
         self._saved_deadline: Any = None
         self._installed_deadline: float | None = None
 
@@ -276,13 +389,99 @@ class HandoffController:
             # error handling and accidentally turn a missing receipt into success.
             self.error = "handoff_status_unconfirmed"
 
-    def can_retry(self, ctx: TurnContext) -> bool:
+    @property
+    def registration_attempts_exhausted(self) -> bool:
+        """True once the Run has issued all the real requests it may issue."""
+        return self.attempts >= MAX_REGISTRATION_ATTEMPTS
+
+    @property
+    def prompts_exhausted(self) -> bool:
+        """True when no further handoff reminder may be injected.
+
+        This is deliberately **not** a closed window: the Run may still issue a
+        real register/resolve request until the deadline, the last turn or the
+        registration budget ends it.
+        """
+        return self.prompts >= MAX_HANDOFF_PROMPTS
+
+    def window_open(self, ctx: TurnContext) -> bool:
+        """Whether a real register/resolve request may still be attempted."""
         return (
             not self.exhausted
-            and self.attempts < 2
+            and not self.registration_attempts_exhausted
             and ctx.turn < ctx.max_turns - 1
             and (self.deadline is None or time.monotonic() < self.deadline)
         )
+
+    def claim_prompt(self, ctx: TurnContext) -> bool:
+        """Spend one bounded handoff prompt, at most once per turn.
+
+        ``False`` means the Run has had every reminder it is going to get. It does
+        not close the window by itself: a real request may still be issued until
+        the deadline, the last turn or the registration budget ends it.
+        """
+        if self.prompts_exhausted or not self.window_open(ctx):
+            return False
+        if self._prompt_turn != ctx.turn:
+            self.prompts += 1
+            self._prompt_turn = ctx.turn
+        return True
+
+    def claim_new_prompt(self, ctx: TurnContext) -> bool:
+        """Prompt once per reply, bounded by ``MAX_HANDOFF_PROMPTS``.
+
+        Used by the bare-text response path, where ``True`` means "ask for
+        another model call". The reply is the key, not the turn: a
+        ``continue_to_next_turn`` rolls ``turn`` back, so a turn key either
+        prompts forever for one reply or stops after a single reminder and never
+        reaches the bounded ``blocked + gap`` close. ``prompts`` keeps its single
+        meaning — reminders the Run is allowed to spend.
+        """
+        if self.prompts_exhausted or not self.window_open(ctx):
+            return False
+        if self.prompted_this_response(ctx):
+            return False
+        self.prompts += 1
+        self._prompted_response = weakref.ref(ctx)
+        return True
+
+    def prompted_this_response(self, ctx: TurnContext) -> bool:
+        """Whether *this* reply already received a reminder (from any observer).
+
+        A second observer in the same pass must not settle the delivery while
+        the first has just asked for another turn: ``handoff_dispositions``
+        would refuse it as ``handoff_pending`` mid-run.
+        """
+        ref = self._prompted_response
+        return ref is not None and ref() is ctx
+
+    def claim_tool_text_correction(self, ctx: TurnContext) -> bool:
+        """Spend the single bounded "that was not a tool call" correction.
+
+        Two separate scopes: ``tool_text_corrections`` is the Run-level quota,
+        while ``_corrected_response`` says which reply already consumed it. At
+        most one observer may answer a reply, so the handoff observer and the
+        team bare-text observer cannot both nudge for the same unfinished turn.
+        ``False`` means either this reply was already answered or the Run has no
+        correction left; that never closes the window, it just returns the reply
+        to the ordinary plain-text path.
+        """
+        if self.corrected_this_response(ctx):
+            return False
+        if self.tool_text_corrections >= MAX_TOOL_TEXT_CORRECTIONS:
+            return False
+        self.tool_text_corrections += 1
+        self._corrected_response = weakref.ref(ctx)
+        return True
+
+    def corrected_this_response(self, ctx: TurnContext) -> bool:
+        """Whether *this* reply is the one the correction already answered.
+
+        The turn number is not usable as a key: ``continue_to_next_turn`` rolls
+        it back, so the next reply arrives with the same value.
+        """
+        ref = self._corrected_response
+        return ref is not None and ref() is ctx
 
     def restore_deadline(self) -> None:
         scope = get_current_execution_scope()
@@ -298,12 +497,13 @@ class HandoffController:
         if self.resolved or not self.required:
             return None
         self.requested = True
-        if self._offer_turn != ctx.turn:
-            if not self.can_retry(ctx):
+        if not self.claim_prompt(ctx):
+            # No reminder is spent here, and the window stays open for a real
+            # request unless its own limits (deadline/turn/attempts) ended it.
+            if not self.window_open(ctx):
                 self.exhausted = True
-                return None
-            self.attempts += 1
-            self._offer_turn = ctx.turn
+            return None
+        self._offer_turn = ctx.turn
         scope = get_current_execution_scope()
         if scope and self.deadline is not None:
             old = scope.metadata.get(WALL_DEADLINE_MONOTONIC_KEY)
@@ -384,7 +584,10 @@ class HandoffController:
             "host_outcome": self.status.outcome,
             "outcome_version": self.status.outcome_version,
             "run_id": str(self.contract.run_id),
+            # Real requests only; the prompt budget is reported separately so a
+            # missing delivery can be diagnosed without guessing which bound hit.
             "attempts": self.attempts,
+            "prompts": self.prompts,
             "error_code": self.error
             or self.status.error_code
             or ("handoff_not_resolved" if not self.resolved else None),
@@ -524,6 +727,10 @@ class HandoffObserver(BaseObserver):
         c = current_handoff()
         if c is None or c is not self.controller or not c.required:
             return None
+        # A reservation belongs to one tool batch. Results are consumed before
+        # the next model call, so anything still reserved here is a dropped
+        # result and must not block a later request forever.
+        c._reserved_executions.clear()
         c.restore_deadline()
         now = time.monotonic()
         remaining = wall_deadline_remaining_s()
@@ -555,8 +762,18 @@ class HandoffObserver(BaseObserver):
             return None
         c.restore_deadline()
         if not ctx.tool_calls and ctx.ai_text.strip() and not c.resolved:
+            leaked = unresolved_tool_text(ctx.ai_text)
+            if leaked is not None and c.claim_tool_text_correction(ctx):
+                # Not a closing intent: nothing ran, so ``requested`` stays false
+                # and no prompt or registration budget is spent. The next turn
+                # either issues the real call or falls through to the ordinary
+                # plain-text path, which keeps the handoff obligation intact.
+                return Intervention(
+                    continue_to_next_turn=True,
+                    inject_messages=[tool_text_guidance(leaked)],
+                )
             c.requested = True
-            if c.can_retry(ctx):
+            if c.claim_new_prompt(ctx):
                 return Intervention(
                     continue_to_next_turn=True,
                     inject_messages=[
@@ -564,8 +781,27 @@ class HandoffObserver(BaseObserver):
                         "Use the handoff tools or explicitly report its absence."
                     ],
                 )
-            c.exhausted = True
+            # Reminders are spent. That is not a closed registration window:
+            # only the deadline, the last turn or the request budget may close
+            # it. Ending here without a receipt is honest, and a register call
+            # that arrives anyway is still accepted.
+            if not c.window_open(ctx):
+                c.exhausted = True
         return None
+
+    @staticmethod
+    def _execution_key(item: Any) -> str:
+        """The loop-minted per-execution identity, never the model's call id.
+
+        ``tool_call_id`` is reused by some parsers across turns and may be
+        missing entirely; using it as a budget key either under-counts new
+        executions or skips the same-batch reservation. The kernel assigns
+        ``execution_id`` before observer hooks, so it is stable between the
+        request and its result and unique per execution.
+        """
+        if isinstance(item, dict):
+            return str(item.get("execution_id") or "")
+        return str(getattr(item, "execution_id", "") or "")
 
     async def on_tool_call(
         self,
@@ -602,6 +838,34 @@ class HandoffObserver(BaseObserver):
                 skip_with_result="The handoff window is closed; preserve the final answer only.",
                 skip_is_error=True,
             )
+        if name in _REGISTRATION_TOOLS:
+            # Reserve, do not charge: another observer may still refuse this
+            # call, and a request that never reached the host must not spend the
+            # budget. ``on_tool_result`` either charges it (executed) or refunds
+            # it (skipped/cancelled/dedup).
+            if c.registration_attempts_exhausted:
+                c.exhausted = True
+                return ToolCallIntervention(
+                    skip_with_result=(
+                        "The handoff window is closed after "
+                        f"{MAX_REGISTRATION_ATTEMPTS} registration attempts; "
+                        "preserve the final answer and its limits."
+                    ),
+                    skip_is_error=True,
+                )
+            execution_id = self._execution_key(tool_call)
+            if execution_id and execution_id in c._charged_executions:
+                return None  # replay of an already charged execution
+            if c.attempts + len(c._reserved_executions) >= MAX_REGISTRATION_ATTEMPTS:
+                return ToolCallIntervention(
+                    skip_with_result=(
+                        "This turn already has the maximum number of handoff "
+                        "requests in flight; wait for their results before retrying."
+                    ),
+                    skip_is_error=True,
+                )
+            if execution_id:
+                c._reserved_executions.add(execution_id)
         scope = get_current_execution_scope()
         owned_task = scope.metadata.get("handoff_board_task_id") if scope else None
         if (
@@ -623,7 +887,10 @@ class HandoffObserver(BaseObserver):
         # credential: the Run must still close the obligation (or reach the
         # bounded exhaustion path) before final prose is accepted.
         if (in_phase and name not in HANDOFF_TOOLS) or (
-            name == "deliver_answer" and not c.resolved and not c.exhausted
+            name == "deliver_answer"
+            and not c.resolved
+            and not c.exhausted
+            and not c.prompts_exhausted
         ):
             c.requested = True
             return ToolCallIntervention(
@@ -633,15 +900,36 @@ class HandoffObserver(BaseObserver):
         return None
 
     async def on_tool_result(self, ctx: TurnContext, result: Any) -> None:
-        """A budget or pause refusal ends preparation for this Run.
+        """Charge a registration only once the tool actually executed.
 
-        Without this the window would keep offering the tool and the model would
-        keep retrying a refused operation to satisfy a plan item.
+        A budget or pause refusal ends preparation for this Run. Without that the
+        window would keep offering the tool and the model would keep retrying a
+        refused operation to satisfy a plan item.
         """
         c = current_handoff()
-        if c is None or c is not self.controller or not c.required or c.prepare_blocked:
+        if c is None or c is not self.controller or not c.required:
             return None
-        if getattr(result, "name", None) != "prepare_super_link_evidence":
+        name = str(getattr(result, "name", "") or "")
+        if name in _REGISTRATION_TOOLS:
+            execution_id = self._execution_key(result)
+            if execution_id:
+                c._reserved_executions.discard(execution_id)
+            status = getattr(result, "execution_status", None)
+            # The request reached the tool body (success or failure both count).
+            # Skipped/cancelled calls never did, and a dedup reference points at
+            # an execution already charged.
+            if status not in {"skipped", "cancelled", "dedup_ref"} and (
+                not execution_id or execution_id not in c._charged_executions
+            ):
+                if execution_id:
+                    c._charged_executions.add(execution_id)
+                c.attempts += 1
+                if c.registration_attempts_exhausted:
+                    c.exhausted = True
+            return None
+        if c.prepare_blocked:
+            return None
+        if name != "prepare_super_link_evidence":
             return None
         try:
             payload = json.loads(getattr(result, "result", "") or "{}")
@@ -662,6 +950,9 @@ class HandoffObserver(BaseObserver):
 
 __all__ = [
     "HANDOFF_KEY",
+    "MAX_HANDOFF_PROMPTS",
+    "MAX_REGISTRATION_ATTEMPTS",
+    "MAX_TOOL_TEXT_CORRECTIONS",
     "RECOVERY_ALLOWED_TOOLS",
     "HandoffContract",
     "HandoffController",
@@ -673,4 +964,6 @@ __all__ = [
     "is_recovery",
     "metadata_is_recovery",
     "recovery_allows",
+    "tool_text_guidance",
+    "unresolved_tool_text",
 ]

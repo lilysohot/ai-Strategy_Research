@@ -24,7 +24,9 @@ from plugins.tools.super_link import _call_channel
 
 #: Keep in sync with ``SOURCE_KINDS`` / ``MATERIAL_TYPES`` / ``MODES`` /
 #: ``DECLARATIONS`` and the per-field limits in ``server/super_link/evidence.py``.
-_SOURCE_KINDS = frozenset({"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt"})
+_SOURCE_KINDS = frozenset(
+    {"handoff", "output", "inbox", "recovery", "inherited", "corpus_receipt", "market_receipt"}
+)
 _MATERIAL_TYPES = frozenset({"original", "excerpt", "tool_receipt_fragment", "research_synthesis"})
 _MODES = frozenset({"full", "quote"})
 _DECLARATIONS = frozenset({"materials_support", "independent_verification", "no_material_facts"})
@@ -98,10 +100,17 @@ def _selection_error(raw: Any) -> str | None:
     material_type = raw.get("material_type")
     if material_type is not None and not _one_of(material_type, _MATERIAL_TYPES):
         return "invalid_selection"
-    effective_type = material_type or (
-        "research_synthesis" if source_kind == "handoff" else "original"
-    )
-    if source_kind == "corpus_receipt" and effective_type != "tool_receipt_fragment":
+    if material_type is not None:
+        effective_type = material_type
+    elif source_kind == "handoff":
+        effective_type = "research_synthesis"
+    elif source_kind in {"corpus_receipt", "market_receipt"}:
+        effective_type = "tool_receipt_fragment"
+    else:
+        effective_type = "original"
+    if source_kind in {"corpus_receipt", "market_receipt"} and (
+        effective_type != "tool_receipt_fragment"
+    ):
         return "material_type_conflict"
     if source_kind == "output" and effective_type == "tool_receipt_fragment":
         return "material_type_conflict"
@@ -165,12 +174,17 @@ async def prepare_super_link_evidence(
         declaration: materials_support / independent_verification / no_material_facts。
             正文含具体事实、数字、日期或外部引用时必须用 materials_support。
         selections: 1—4 项；每项的 source_kind 只能是
-            handoff / output / inbox / recovery / inherited / corpus_receipt，
+            handoff / output / inbox / recovery / inherited / corpus_receipt / market_receipt，
             material_type 只能是
-            original / excerpt / tool_receipt_fragment / research_synthesis。
+            original / excerpt / tool_receipt_fragment / research_synthesis
+            （corpus_receipt 与 market_receipt 只接受 tool_receipt_fragment，省略时按此处理）。
             supports 为必填短句（≤300字），说明该材料支持哪一条判断。
             mode=quote 时必填逐字 quote（必须与来源原文完全一致，不得改写）；
             ref 为来源路径，不超过500字；inbox 必须给 message_id。
+            market_receipt 只接受本 Run 的 mref:<32hex>（行情）或 wref:<32hex>（监控快照）；
+            mref/wref 不能填进 corpus_receipt/recovery，也不要另写文件冒充回执。
+            它的 source_time 由宿主从回执 as_of 推导（缺失即 unknown，传入值被忽略）；
+            mode=full 仅在回执文本 ≤8192 字节时可用，超出改用 mode=quote。
             可选 occurrence（同一引文多处出现时指定第几处）、
             context_chars（默认200，最大400）、title（≤80字）、source_time（YYYY-MM-DD）。
         note: 不超过500字，说明这些材料的用途与局限，会进入审核输入。

@@ -38,7 +38,7 @@ def handoff_dispositions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     scope = get_current_execution_scope()
     if c is None or not c.required or scope is None:
         return items
-    if not c.resolved and not c.exhausted:
+    if not c.resolved and not c.exhausted and not c.prompts_exhausted:
         raise ValueError("handoff_pending: register or record an explicit end/objection first")
     task_id = scope.metadata.get(BOARD_KEY)
     if not task_id:

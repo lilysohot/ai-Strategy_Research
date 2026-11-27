@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from frontier_agent.components.agent_bus import AgentBus
 from frontier_agent.core.execution_context import (
     ExecutionScope,
     reset_current_execution_scope,
@@ -23,18 +24,26 @@ from frontier_agent.core.loop_types import (
     ToolCallIntervention,
     ToolResult,
 )
-from frontier_agent.core.runtime.loop.agent_loop import run_agent_loop
+from frontier_agent.core.runtime import registry
+from frontier_agent.core.runtime.loop.agent_loop import _execute_tool_batch, run_agent_loop
+from frontier_agent.core.tool import Tool
 from plugins.tools.super_link import resolve_super_link_handoff
+from plugins.tools.task_board import clear_board, snapshot_tasks
 from tests.test_team_atomic_delivery import turn_context
 from workflows._shared.handoff import (
     HANDOFF_KEY,
     HANDOFF_TOOLS,
+    MAX_HANDOFF_PROMPTS,
+    MAX_REGISTRATION_ATTEMPTS,
+    MAX_TOOL_TEXT_CORRECTIONS,
     HandoffContract,
     HandoffController,
     HandoffObserver,
     current_handoff,
+    unresolved_tool_text,
 )
 from workflows._shared.handoff_channel import load_handoff_channel, super_link_tool_names
+from workflows.agent_team.handoff import BOARD_KEY, ensure_handoff_task
 
 
 def contract_data(role="single", relation="reply", **changes):
@@ -208,7 +217,8 @@ async def test_deadline_clamps_handoff_and_restores_final_answer_reserve():
         c.deadline = time.monotonic() - 1
         ctx.turn = 2
         assert c.offer(ctx) is None
-        assert c.exhausted and c.attempts == 1
+        # A prompt is not a request: passing the deadline spends no attempt.
+        assert c.exhausted and c.attempts == 0
 
 
 async def test_budget_exhaustion_never_adds_an_extra_model_call():
@@ -598,24 +608,414 @@ async def test_renewable_deadline_object_is_restored_after_handoff():
         assert scope.metadata[WALL_DEADLINE_MONOTONIC_KEY] is deadline
 
 
-async def test_two_attempt_cap_also_blocks_out_of_schema_late_tool():
-    c, _ = controller()
+async def test_registration_attempts_exhaust_then_window_closes():
+    """The bound applies to real requests; prompts alone never close the window."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
     ctx = turn_context(turn=1, max_turns=10)
     with scope_for(c):
         assert c.offer(ctx)
-        ctx.turn = 2
-        assert c.offer(ctx)
-        ctx.turn = 3
-        assert c.offer(ctx) is None
-        denial = await HandoffObserver(c).on_tool_call(
+        for turn in (2, 3):
+            ctx.turn = turn
+            assert (
+                await observer.on_tool_call(
+                    ctx,
+                    {
+                        "id": f"call-{turn}",
+                        "execution_id": f"exec-{turn}",
+                        "name": "register_super_link_delivery",
+                        "args": {},
+                    },
+                )
+                is None
+            )
+            await observer.on_tool_result(
+                ctx,
+                tool_result(
+                    "register_super_link_delivery", f"call-{turn}", execution_id=f"exec-{turn}"
+                ),
+            )
+        assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+        ctx.turn = 4
+        denial = await observer.on_tool_call(
+            ctx, {"id": "call-late", "name": "register_super_link_delivery", "args": {}}
+        )
+        assert denial and denial.skip_is_error
+        assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+        assert c.exhausted
+        # A closed window never turns into a receipt.
+        assert c.result()["outcome"] == "missing"
+
+
+async def test_same_registration_call_is_counted_once():
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = turn_context(turn=1, max_turns=10)
+    call = {
+        "id": "call-dup",
+        "execution_id": "exec-dup",
+        "name": "register_super_link_delivery",
+        "args": {},
+    }
+    with scope_for(c):
+        assert await observer.on_tool_call(ctx, call) is None
+        assert await observer.on_tool_call(ctx, call) is None
+        assert c.attempts == 0
+        await observer.on_tool_result(
+            ctx,
+            tool_result("register_super_link_delivery", "call-dup", execution_id="exec-dup"),
+        )
+        await observer.on_tool_result(
+            ctx,
+            tool_result("register_super_link_delivery", "call-dup", execution_id="exec-dup"),
+        )
+        assert c.attempts == 1
+
+
+async def test_handoff_prompts_are_bounded_but_registration_stays_reachable():
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    with scope_for(c):
+        c.requested = True
+        for turn in range(1, MAX_HANDOFF_PROMPTS + 1):
+            assert await observer.on_before_llm(incident_context(turn)) is not None
+        assert c.prompts == MAX_HANDOFF_PROMPTS
+        later = incident_context(MAX_HANDOFF_PROMPTS + 1)
+        assert await observer.on_before_llm(later) is None
+        # Reminders stopped, but the window is still open for a real request.
+        assert not c.exhausted
+        assert (
+            await observer.on_tool_call(
+                later,
+                {
+                    "id": "late-register",
+                    "execution_id": "exec-late",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        await observer.on_tool_result(
+            later,
+            tool_result("register_super_link_delivery", "late-register", execution_id="exec-late"),
+        )
+        assert c.attempts == 1
+
+
+async def test_spent_reminders_never_close_the_registration_window():
+    """Issue-1 probe: the 6th prompt and the bare text after it must not close it."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    with scope_for(c):
+        c.requested = True
+        for turn in range(1, MAX_HANDOFF_PROMPTS + 1):
+            assert await observer.on_before_llm(incident_context(turn)) is not None
+
+        # Same turn as the last reminder: no extra nudge, but no close either -
+        # the 6th reminder is already in context.
+        same = incident_context(MAX_HANDOFF_PROMPTS)
+        same.ai_text = "final prose"
+        same.tool_calls = []
+        assert await observer.on_llm_response(same) is None
+        assert not c.exhausted
+        assert (
+            await observer.on_tool_call(
+                same,
+                {
+                    "id": "after-6th",
+                    "execution_id": "exec-after-6th",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+
+        # The next turn has no reminder left, but the window stays open.
+        nxt = incident_context(MAX_HANDOFF_PROMPTS + 1)
+        nxt.ai_text = "final prose"
+        nxt.tool_calls = []
+        assert await observer.on_llm_response(nxt) is None
+        assert c.prompts == MAX_HANDOFF_PROMPTS
+        assert not c.exhausted
+        assert (
+            await observer.on_tool_call(
+                nxt,
+                {
+                    "id": "after-prompts",
+                    "execution_id": "exec-after-prompts",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        await observer.on_tool_result(
+            nxt,
+            tool_result(
+                "register_super_link_delivery",
+                "after-prompts",
+                execution_id="exec-after-prompts",
+            ),
+        )
+        assert c.attempts == 1
+
+
+@pytest.mark.parametrize("status", ["skipped", "cancelled", "dedup_ref"])
+async def test_refused_registration_calls_do_not_spend_the_budget(status):
+    """Issue-2 probe: reserve, then refund when no tool body ever ran."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = turn_context(turn=1, max_turns=10)
+    with scope_for(c):
+        for i in (1, 2):
+            assert (
+                await observer.on_tool_call(
+                    ctx,
+                    {
+                        "id": f"call-{i}",
+                        "execution_id": f"exec-{i}",
+                        "name": "register_super_link_delivery",
+                        "args": {},
+                    },
+                )
+                is None
+            )
+        assert len(c._reserved_executions) == 2
+        for i in (1, 2):
+            await observer.on_tool_result(
+                ctx,
+                tool_result(
+                    "register_super_link_delivery",
+                    f"call-{i}",
+                    status=status,
+                    is_error=status != "dedup_ref",
+                    execution_id=f"exec-{i}",
+                ),
+            )
+        assert c.attempts == 0
+        assert not c.exhausted
+        # The next real request is still accepted and charged once.
+        assert (
+            await observer.on_tool_call(
+                ctx,
+                {
+                    "id": "call-3",
+                    "execution_id": "exec-3",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        await observer.on_tool_result(
+            ctx,
+            tool_result("register_super_link_delivery", "call-3", execution_id="exec-3"),
+        )
+        assert c.attempts == 1
+
+
+async def test_same_batch_registration_calls_are_capped():
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = turn_context(turn=1, max_turns=10)
+    with scope_for(c):
+        for i in (1, 2):
+            assert (
+                await observer.on_tool_call(
+                    ctx,
+                    {
+                        "id": f"batch-{i}",
+                        "execution_id": f"exec-batch-{i}",
+                        "name": "register_super_link_delivery",
+                        "args": {},
+                    },
+                )
+                is None
+            )
+        third = await observer.on_tool_call(
             ctx,
             {
+                "id": "batch-3",
+                "execution_id": "exec-batch-3",
                 "name": "register_super_link_delivery",
                 "args": {},
             },
         )
-        assert denial and denial.skip_is_error
-        assert c.attempts == 2
+        assert third is not None and third.skip_is_error
+        assert c.attempts == 0
+        assert not c.exhausted
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", None])
+async def test_executed_registration_is_charged_once(status):
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = turn_context(turn=1, max_turns=10)
+    with scope_for(c):
+        assert (
+            await observer.on_tool_call(
+                ctx,
+                {
+                    "id": "call-1",
+                    "execution_id": "exec-1",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        await observer.on_tool_result(
+            ctx,
+            tool_result(
+                "register_super_link_delivery",
+                "call-1",
+                status=status,
+                is_error=status == "failed",
+                execution_id="exec-1",
+            ),
+        )
+        assert c.attempts == 1
+
+
+async def test_dropped_result_reservation_is_cleared_on_the_next_turn():
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = turn_context(turn=1, max_turns=10)
+    with scope_for(c):
+        c.requested = True
+        assert (
+            await observer.on_tool_call(
+                ctx,
+                {
+                    "id": "dropped",
+                    "execution_id": "exec-dropped",
+                    "name": "register_super_link_delivery",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        assert c._reserved_executions == {"exec-dropped"}
+        ctx.turn = 2
+        assert await observer.on_before_llm(ctx) is not None
+        assert c._reserved_executions == set()
+        assert c.attempts == 0
+
+
+async def _run_real_batch(c, calls, executions, *, turn=1, offset=0):
+    """Drive the real tool batch so the kernel mints the execution identity."""
+
+    async def fake(**kwargs):
+        executions.append(kwargs)
+        return "ok"
+
+    tool_obj = Tool(
+        name="register_super_link_delivery",
+        description="test registration tool",
+        parameters={"type": "object", "properties": {}},
+        func=fake,
+    )
+    messages = []
+    ctx = turn_context(turn=turn, max_turns=10)
+    ctx.tool_calls = calls
+    with scope_for(c):
+        await _execute_tool_batch(
+            LoopConfig(),
+            [HandoffObserver(c)],
+            {tool_obj.name: tool_obj},
+            messages,
+            {},
+            turn,
+            offset,
+            ctx,
+            calls,
+        )
+
+
+async def test_real_batch_missing_ids_cannot_exceed_the_budget():
+    """Issue-3 probe 1: the kernel mints identity before observers run."""
+    c, _ = controller(evidence_version=3)
+    executions = []
+    calls = [{"name": "register_super_link_delivery", "args": {"i": i}} for i in range(3)]
+
+    await _run_real_batch(c, calls, executions)
+
+    assert len(executions) == MAX_REGISTRATION_ATTEMPTS
+    assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+    assert c.exhausted
+
+
+async def test_real_batch_duplicate_ids_still_reserve_each_execution():
+    """Issue-3 probe 2: same model id, different requests, both must count."""
+    c, _ = controller(evidence_version=3)
+    executions = []
+    calls = [
+        {"id": "qwen_tc_0", "name": "register_super_link_delivery", "args": {"i": 0}},
+        {"id": "qwen_tc_0", "name": "register_super_link_delivery", "args": {"i": 1}},
+    ]
+
+    await _run_real_batch(c, calls, executions)
+
+    assert len(executions) == 2
+    assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+    assert c.exhausted
+
+
+async def test_cross_turn_reused_parser_id_is_charged_per_execution():
+    """Issue-3 probe 3: a reused qwen id must not dedupe a new execution."""
+    c, _ = controller(evidence_version=3)
+    executions = []
+    call = {"id": "qwen_tc_0", "name": "register_super_link_delivery", "args": {"i": 0}}
+
+    await _run_real_batch(c, [dict(call)], executions, turn=1, offset=0)
+    assert c.attempts == 1
+    assert not c.exhausted
+
+    await _run_real_batch(c, [dict(call)], executions, turn=2, offset=1)
+    assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+    assert c.exhausted
+
+    await _run_real_batch(c, [dict(call)], executions, turn=3, offset=2)
+    assert len(executions) == MAX_REGISTRATION_ATTEMPTS
+    assert c.attempts == MAX_REGISTRATION_ATTEMPTS
+
+
+async def test_team_bare_text_spent_reminders_do_not_close_the_window(monkeypatch):
+    from workflows._shared import handoff as handoff_module
+    from workflows.agent_team.observers.bare_text_finalize import BareTextFinalizeObserver
+
+    c, _ = controller(evidence_version=3)
+    c.prompts = MAX_HANDOFF_PROMPTS
+    monkeypatch.setattr(handoff_module, "current_handoff", lambda: c)
+    ctx = turn_context(turn=9, max_turns=20)
+    ctx.ai_text = "final prose"
+    ctx.metadata["finish_reason"] = "length"
+
+    assert await BareTextFinalizeObserver().on_llm_response(ctx) is None
+    assert not c.exhausted
+    assert (
+        await HandoffObserver(c).on_tool_call(
+            ctx, {"id": "team-late", "name": "register_super_link_delivery", "args": {}}
+        )
+        is None
+    )
+
+
+def test_spent_reminders_allow_a_blocked_handoff_disposition():
+    from frontier_agent.core.execution_context import get_current_execution_scope
+    from workflows.agent_team.handoff import handoff_dispositions
+
+    c, _ = controller(evidence_version=3)
+    c.prompts = MAX_HANDOFF_PROMPTS
+    with scope_for(c):
+        scope = get_current_execution_scope()
+        assert scope is not None
+        scope.metadata["handoff_board_task_id"] = "task-1"
+        items = handoff_dispositions([{"id": "task-1", "resolution": "resolved"}])
+        assert items[-1]["resolution"] == "blocked"
+        assert "No confirmed formal handoff" in items[-1]["notes"]
 
 
 async def test_explicit_no_obligation_adds_no_host_query_or_extra_turn():
@@ -655,3 +1055,417 @@ async def test_hung_host_cannot_consume_the_final_answer_reserve():
     await asyncio.wait_for(c.refresh(), timeout=0.5)
     assert c.error == "handoff_status_unconfirmed"
     assert not c.resolved
+
+
+# --- F02 (2026-11-27): preparation progress must not spend registration attempts ---
+#
+# Field Run 4a2e4c84: a pseudo tool call in prose, then read_file on a file that was
+# never created, then a blocked bash. Two *offer* rounds were counted as failures and
+# the window closed before the model ever called register/resolve once. These tests
+# replay that exact order against the real controller/observer. They are red until
+# preparation progress and registration retries get separate budgets.
+#
+# ``test_two_attempt_cap_also_blocks_out_of_schema_late_tool`` above pins the old
+# counting and must be rewritten by the same change that makes these pass.
+
+
+def incident_context(turn=14):
+    ctx = turn_context(turn=turn, max_turns=600)
+    ctx.task_id, ctx.role_id = "main", "stateful_react"
+    return ctx
+
+
+def tool_result(name, call_id, *, status="succeeded", is_error=False, result="{}", execution_id=""):
+    return ToolResult(
+        name=name,
+        args={},
+        result=result,
+        duration_ms=1,
+        tool_call_id=call_id,
+        is_error=is_error,
+        execution_status=status,
+        execution_id=execution_id,
+    )
+
+
+async def test_preparation_rounds_are_not_registration_attempts():
+    """An offered window, a legal read and a refused bash spend no registration budget."""
+    c, port = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    with scope_for(c):
+        c.requested = True
+        for turn in range(1, 6):
+            ctx = incident_context(turn)
+            offer = await observer.on_before_llm(ctx)
+            assert offer is not None, f"preparation window closed at turn {turn}"
+            assert "register_super_link_delivery" in offer.allowed_tool_names
+            assert (
+                await observer.on_tool_call(ctx, {"name": "read_file", "args": {"path": "x"}})
+                is None
+            )
+        assert c.attempts == 0
+        assert not c.exhausted
+        assert port.calls >= 1
+
+
+@pytest.mark.parametrize("tool", ["register_super_link_delivery", "resolve_super_link_handoff"])
+async def test_incident_sequence_keeps_the_first_registration_reachable(tool):
+    """read_file (missing file) -> blocked bash -> the first request must still work."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    with scope_for(c):
+        ctx = incident_context(14)
+        ctx.ai_text = (
+            "<create_file>\n<path>/outputs/scratch/market_receipts_20261127.json</path>\n"
+            '<data>{"receipts": []}</data>\n</create_file>'
+        )
+        ctx.tool_calls = []
+        correction = await observer.on_llm_response(ctx)
+        # F03: markup in prose is a protocol failure, not a closing intent, so it
+        # neither opens the offer nor spends a registration attempt.
+        assert correction is not None and correction.continue_to_next_turn
+        assert c.tool_text_corrections == 1
+        assert c.requested is False
+        assert not c.exhausted
+        assert c.attempts == 0
+
+        # The model answers in real prose next; that turn is what opens the
+        # window, exactly as in the field after the correction.
+        ctx.ai_text = "行情快照 41.79，收盘 41.00，监控未开启。"
+        prompt = await observer.on_llm_response(ctx)
+        assert prompt is not None and prompt.continue_to_next_turn
+        assert c.requested and c.prompts == 1
+        assert c.attempts == 0
+
+        ctx.ai_text = ""
+        assert await observer.on_before_llm(ctx) is not None
+        assert (
+            await observer.on_tool_call(
+                ctx,
+                {"name": "read_file", "args": {"path": "/outputs/scratch/market_receipts.json"}},
+            )
+            is None
+        )
+
+        ctx.turn = 15
+        assert await observer.on_before_llm(ctx) is not None
+        blocked = await observer.on_tool_call(ctx, {"name": "bash", "args": {"command": "true"}})
+        assert blocked is not None and blocked.skip_is_error
+        assert c.attempts == 0
+
+        ctx.turn = 16
+        offer = await observer.on_before_llm(ctx)
+        assert offer is not None, "the window closed before any registration was attempted"
+        assert {"register_super_link_delivery", "resolve_super_link_handoff"} <= set(
+            offer.allowed_tool_names
+        )
+        assert c.attempts == 0
+        assert (
+            await observer.on_tool_call(
+                ctx,
+                {
+                    "name": tool,
+                    "id": "first-request",
+                    "execution_id": "exec-first",
+                    "args": {},
+                },
+            )
+            is None
+        )
+        # The reservation is not a charge yet.
+        assert c.attempts == 0
+        await observer.on_tool_result(
+            ctx, tool_result(tool, "first-request", execution_id="exec-first")
+        )
+        # The executed request spends exactly one attempt.
+        assert c.attempts == 1
+        assert not c.exhausted
+
+
+async def test_same_turn_callbacks_do_not_double_count():
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c)
+    ctx = incident_context(14)
+    with scope_for(c):
+        c.requested = True
+        first = await observer.on_before_llm(ctx)
+        second = await observer.on_before_llm(ctx)
+        assert first is not None and second is not None
+        assert c.attempts == 0
+
+
+async def test_past_deadline_still_closes_the_window_without_a_receipt():
+    """A real deadline keeps the bounded exit: no receipt, no infinite retry."""
+    c, _ = controller(evidence_version=3)
+    observer = HandoffObserver(c, deadline=time.monotonic() - 1)
+    ctx = incident_context(14)
+    with scope_for(c):
+        c.requested = True
+        assert await observer.on_before_llm(ctx) is None
+        blocked = await observer.on_tool_call(
+            ctx, {"name": "register_super_link_delivery", "args": {}}
+        )
+        assert blocked is not None and blocked.skip_is_error
+        assert c.exhausted
+        assert c.result()["outcome"] == "missing"
+        assert c.result()["error_code"] == "handoff_not_resolved"
+
+
+#: Field Run 4a2e4c84, turn 14 — assistant content verbatim, thinking excluded.
+#: ``tool_calls=[]``: the model wrote the call into prose and nothing ran.
+INCIDENT_TURN_14_TEXT = """<create_file>
+<path>/outputs/scratch/market_receipts_20261127.json</path>
+<data>{"run": "2026-11-27", "symbol": "601138.SH", "purpose": "工业富联监控设定与行情核对的本轮回执留档（供 Super-link 交付材料包引用）", "receipts": [{"tool": "market_quote", "evidence_ref": "mref:5b451295930144ac963a16ae40bfc3e8", "as_of": "2026-11-27T12:09:24+08:00", "price_kind": "snapshot", "trade_date": "2026-11-27", "fields": {"last_price": 41.79, "open_price": 41.2, "high_price": 42.11, "low_price": 40.66, "prev_price": 41.0, "price_change": 0.79, "price_change_ratio_pct": 1.926829, "turnover": 3313352100.0, "turnover_yi_cny": "33.133521", "volume": 79983946.0, "volume_yi_shares": "0.79983946", "pe_ttm": 15.595853, "pe_mrq": 15.404816, "pb_mrq": 4.351487, "ps_ttm": 0.668578, "pcf_ttm": 65.847235}, "note": "last_price 是 as_of 时刻的行情快照，不代表最终收盘价"}, {"tool": "market_history", "evidence_ref": "mref:3a525c170be142babf6bbd7485416bb8", "retrieved_at": "2026-11-27T12:10:23+08:00", "days": 90, "count_closed": 58, "latest_closed_trade_date": "2026-11-26", "window": {"first_closed": "2026-08-31", "last_closed": "2026-11-26", "max_high": {"trade_date": "2026-09-07", "high_price": 66.88}, "min_low": {"trade_date": "2026-11-17", "low_price": 35.01}, "last_close": {"trade_date": "2026-11-26", "close_price": 41.0}}, "provisional": {"trade_date": "2026-11-27", "bar_status": "provisional", "comparison_eligible": false, "open_price": 41.2, "high_price": 42.11, "low_price": 40.66, "close_price": 41.79}}, {"tool": "get_watch_targets", "evidence_ref": "wref:36d460e07a6544b788d22cb68bdbf6f4", "ok": true, "auto_manage": false, "remaining": 3, "targets": []}, {"tool": "submit_watch_intents", "ok": false, "error": "当前会话尚未开启 Agent 自动维护监控", "attempted_intents": ["上穿 46.70 crossing", "上穿 55.00 crossing", "下穿 35.01 crossing"], "note": "落库未成功；该回执为工具返回，未分配 evidence_ref"}]}
+</data>
+</create_file>"""
+
+
+class _ScriptedClient:
+    """Offline model: one canned response per call, the last one repeats."""
+
+    model = "offline"
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = 0
+
+    async def chat(self, messages, **kwargs):
+        self.calls += 1
+        return self.responses[min(self.calls - 1, len(self.responses) - 1)]
+
+
+def _create_file_tool(executions, target):
+    """A writer that only runs if the kernel actually dispatches a call."""
+
+    async def create_file(path, data=""):
+        executions.append(path)
+        target.write_text(data, encoding="utf-8")
+        return '{"ok": true}'
+
+    return Tool(
+        name="create_file",
+        description="test writer",
+        parameters={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "data": {"type": "string"}},
+            "required": ["path"],
+        },
+        func=create_file,
+    )
+
+
+async def test_incident_turn_14_markup_is_neither_executed_nor_final(tmp_path):
+    """The field reply is a protocol failure, not a created file and not an answer."""
+    c, port = controller()
+    executions = []
+    target = tmp_path / "market_receipts_20261127.json"
+    client = _ScriptedClient([LLMResponse(content=INCIDENT_TURN_14_TEXT, tool_calls=[])])
+
+    result = await run_agent_loop(
+        llm=client,
+        system_prompt="Deliver the market review",
+        user_message="Create the receipt file and finish",
+        tools=[_create_file_tool(executions, target)],
+        config=LoopConfig(
+            task_id="main",
+            role_id="stateful_react",
+            max_turns=1,
+            loop_policy=LoopPolicy(terminal_tool_names=(), no_tool_behavior="stop"),
+        ),
+        scope_metadata={HANDOFF_KEY: c},
+        observers=[HandoffObserver(c)],
+    )
+
+    assert executions == []
+    assert not target.exists()
+    assert result.tool_calls_count == 0
+    # The turn was corrected once, not read as the Run's closing intent.
+    assert c.tool_text_corrections == MAX_TOOL_TEXT_CORRECTIONS
+    assert c.attempts == 0
+    assert port.calls >= 1
+    assert result.metadata["handoff"]["outcome"] == "missing"
+    assert "No such call was executed" in str(result.messages)
+
+
+async def test_a_genuine_plain_answer_still_owes_the_handoff():
+    """The fix is not a bypass: real prose keeps the existing obligation path."""
+    c, _ = controller()
+    observer = HandoffObserver(c)
+    ctx = incident_context(20)
+    plain = "已完成调研：快照 41.79，收盘 41.00，监控未开启，语料仅一条 docx。"
+    ctx.ai_text = plain
+    assert unresolved_tool_text(plain) is None
+
+    with scope_for(c):
+        iv = await observer.on_llm_response(ctx)
+
+    assert iv is not None and iv.continue_to_next_turn
+    assert c.tool_text_corrections == 0
+    assert c.requested is True
+    assert c.prompts == 1
+    assert c.attempts == 0
+
+
+async def test_the_protocol_correction_is_bounded_to_the_run():
+    """A second markup reply falls back to the ordinary handoff prompt path."""
+    c, _ = controller()
+    observer = HandoffObserver(c)
+    ctx = incident_context(14)
+    ctx.ai_text = INCIDENT_TURN_14_TEXT
+    with scope_for(c):
+        first = await observer.on_llm_response(ctx)
+        assert first is not None and first.continue_to_next_turn
+        assert first.inject_messages and "No such call was executed" in first.inject_messages[0]
+        assert c.requested is False
+        assert c.claim_tool_text_correction(ctx) is False  # this reply already answered
+
+        # A different reply keeps the same rolled-back turn number and must not
+        # be treated as the one already corrected.
+        repeated = incident_context(14)
+        repeated.ai_text = INCIDENT_TURN_14_TEXT
+        assert c.corrected_this_response(repeated) is False
+        second = await observer.on_llm_response(repeated)
+
+    assert second is not None and second.continue_to_next_turn
+    assert second.inject_messages != first.inject_messages
+    assert c.tool_text_corrections == MAX_TOOL_TEXT_CORRECTIONS
+    assert c.requested is True
+    assert c.prompts == 1
+    assert c.attempts == 0
+
+
+async def test_reminders_are_once_per_reply_and_bounded():
+    """Each reply may be reminded once; the budget is what ends the loop."""
+    c, _ = controller()
+    observer = HandoffObserver(c)
+    replies = []
+    for _ in range(MAX_HANDOFF_PROMPTS + 1):
+        ctx = incident_context(14)  # same rolled-back turn for every reply
+        ctx.ai_text = "行情快照 41.79，收盘 41.00。"
+        replies.append(ctx)
+
+    with scope_for(c):
+        first = await observer.on_llm_response(replies[0])
+        assert first is not None and first.continue_to_next_turn
+        assert c.prompts == 1
+        # The same reply again: no second reminder, no second model call.
+        assert await observer.on_llm_response(replies[0]) is None
+        assert c.prompts == 1
+        for offset, ctx in enumerate(replies[1:], start=2):
+            iv = await observer.on_llm_response(ctx)
+            if offset <= MAX_HANDOFF_PROMPTS:
+                assert iv is not None and iv.continue_to_next_turn, offset
+                assert c.prompts == offset
+            else:
+                # Budget spent: prose is no longer answered with another turn.
+                assert iv is None
+
+    assert c.prompts == MAX_HANDOFF_PROMPTS
+    assert c.prompts_exhausted
+    assert not c.exhausted  # the window stays open; the Team path closes as blocked
+    assert c.attempts == 0
+
+
+async def test_team_bare_text_does_not_record_a_corrected_markup_turn():
+    from workflows.agent_team.observers.bare_text_finalize import BareTextFinalizeObserver
+
+    c, _ = controller()
+    ctx = turn_context(turn=14, max_turns=600)
+    ctx.ai_text = INCIDENT_TURN_14_TEXT
+    assert c.claim_tool_text_correction(ctx) is True
+
+    with scope_for(c):
+        iv = await BareTextFinalizeObserver().on_llm_response(ctx)
+
+    assert iv is not None and iv.continue_to_next_turn
+    assert "final_answer" not in ctx.metadata
+    assert c.attempts == 0
+
+
+@pytest.fixture
+def handoff_board():
+    """A real task board for ``main``, plus the bus the tools look up."""
+    bus = AgentBus()
+    saved = registry.snapshot()
+    registry.register(AgentBus, bus)
+    try:
+        yield bus
+    finally:
+        clear_board("main")
+        registry.restore(saved)
+
+
+async def test_real_loop_closes_a_pending_handoff_as_blocked_with_a_gap(handoff_board):
+    """Markup, then prose with no receipt: the Team path must end honestly.
+
+    Driven by the real loop, the real board and the real
+    ``settle_bare_text_handoff``: a correction, then one reminder per reply, and
+    a legal ``blocked + gap`` close once the reminders are spent. Replacing the
+    settle with a no-op hid the ``handoff_pending`` refusal that left the run on
+    ``no_tool`` with an open task and no final answer.
+    """
+    from workflows.agent_team.observers.bare_text_finalize import BareTextFinalizeObserver
+
+    c, _ = controller()
+    with scope_for(c) as setup_scope:
+        await ensure_handoff_task()
+        board_id = setup_scope.metadata[BOARD_KEY]
+    assert board_id
+
+    plain = "行情快照 41.79，收盘 41.00；监控未开启，语料仅一条 docx，发布日期未知。"
+    client = _ScriptedClient(
+        [
+            LLMResponse(content=INCIDENT_TURN_14_TEXT, tool_calls=[]),
+            LLMResponse(content=plain, tool_calls=[]),
+        ]
+    )
+
+    result = await run_agent_loop(
+        llm=client,
+        system_prompt="Answer",
+        user_message="Report",
+        tools=[],
+        config=LoopConfig(
+            task_id="main",
+            role_id="stateful_react",
+            max_turns=200,
+            loop_policy=LoopPolicy(terminal_tool_names=(), no_tool_behavior="stop"),
+        ),
+        scope_metadata={HANDOFF_KEY: c, BOARD_KEY: board_id},
+        observers=[HandoffObserver(c, team=True), BareTextFinalizeObserver()],
+    )
+
+    assert c.tool_text_corrections == MAX_TOOL_TEXT_CORRECTIONS
+    assert c.prompts == MAX_HANDOFF_PROMPTS
+    # Bounded by construction: one correction, the reminder budget, one close.
+    assert client.calls == MAX_HANDOFF_PROMPTS + 2
+    assert result.metadata.get("final_answer") == plain
+    assert result.stopped_by == "final_answer"
+    assert result.metadata["handoff"]["outcome"] == "missing"
+    assert c.attempts == 0
+
+    handoff_task = next(task for task in snapshot_tasks("main") if task["id"] == board_id)
+    assert handoff_task["resolution"] == "blocked"
+    assert handoff_task["gap"]
+    assert handoff_task["notes"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (INCIDENT_TURN_14_TEXT, "create_file"),
+        ('<tool_call>{"name": "read_file"}</tool_call>', "tool_call"),
+        ('<tool_response>{"ok": true, "outcome": "registered"}</tool_response>', "tool_response"),
+        ("<function=read_file><parameter=path>/a</parameter></function>", "function"),
+        # Prose about the protocol is not a call: open tags and code spans.
+        ("Use the <tool_call> tag to describe the protocol.", None),
+        ("Inline `<function>` inside a sentence.", None),
+        ("Inline `<create_file></create_file>` example.", None),
+        ("No code block: `<create_file>` is an open tag with no close.", None),
+        ("```xml\n<create_file><path>/a</path></create_file>\n```", None),
+        ("收盘价 41.79，最高 66.88，监控未开启。", None),
+        ("", None),
+    ],
+)
+def test_only_executable_markup_counts_as_unresolved_tool_text(text, expected):
+    assert unresolved_tool_text(text) == expected
