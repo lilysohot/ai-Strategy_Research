@@ -365,6 +365,9 @@ _CORPUS_TOOL_REF = re.compile(r"(ce|cpage|cmeta):([0-9a-f]{32})")
 _CORPUS_SEARCH_REF = re.compile(r"eref:([0-9a-f]{64}):(0|[1-9][0-9]{0,3})")
 
 _MARKET_REF = re.compile(r"(mref|wref):([0-9a-f]{32})")
+#: A host-recorded date must be exactly ``YYYY-MM-DD``: patching a sliced value
+#: lets junk suffixes or unpadded months become a "known" publication date.
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 #: A prefix is not a credential: ``mref`` may only be backed by a market-data
 #: tool and ``wref`` only by the watch snapshot. A shared tool allowlist would
 #: let one authenticate the other.
@@ -478,13 +481,19 @@ def _corpus_source_time(value: dict[str, Any]) -> str:
     not (``PUBLICATION_BASES``), and a model declaration never is. The receipt
     omits the field entirely today, so every excerpt reads ``unknown`` unless a
     writer recorded one — an honest gap rather than a reconstructed date.
+
+    The whole value must be ``YYYY-MM-DD``: slicing the first ten characters
+    would turn ``2026-10-27junk`` into a known date, and ``strptime`` alone
+    accepts unpadded values such as ``2026-1-2``.
     """
     from plugins.corpus.publication_dates import PUBLICATION_BASES
 
     published = value.get("published")
     if value.get("published_basis") not in PUBLICATION_BASES or not isinstance(published, str):
         return "unknown"
-    candidate = published.strip()[:10]
+    candidate = published.strip()
+    if _ISO_DATE.fullmatch(candidate) is None:
+        return "unknown"
     try:
         datetime.strptime(candidate, "%Y-%m-%d")
     except ValueError:
@@ -493,15 +502,22 @@ def _corpus_source_time(value: dict[str, Any]) -> str:
 
 
 def _receipt_source_time(as_of: Any) -> str:
-    """``as_of`` -> ``YYYY-MM-DD`` or ``unknown``; never a file/range guess."""
-    if not isinstance(as_of, str) or not as_of.strip():
+    """``as_of`` -> ``YYYY-MM-DD`` or ``unknown``; never a file/range guess.
+
+    Market receipts record a timestamp, so this parses the whole value instead
+    of sharing the corpus date rule: a bare slicing would accept
+    ``2026-10-27junk``, while ``2026-1-2T10:00:00`` is not an ISO timestamp.
+    """
+    if not isinstance(as_of, str):
         return "unknown"
-    candidate = as_of.strip()[:10]
+    value = as_of.strip()
+    if not value or _ISO_DATE.fullmatch(value[:10]) is None:
+        return "unknown"
     try:
-        datetime.strptime(candidate, "%Y-%m-%d")
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return "unknown"
-    return candidate
+    return parsed.date().isoformat()
 
 
 def _read_market_receipt(selection: dict[str, Any], state: SourceState) -> SourceMaterial:

@@ -185,12 +185,10 @@ def normalize_selection(raw: dict[str, Any]) -> dict[str, Any]:
                 datetime.strptime(source_time, "%Y-%m-%d")
             except ValueError as exc:
                 raise _fail("invalid_selection") from exc
-    if source_kind in {"corpus_receipt", "market_receipt"}:
-        # A receipt owns its point in time: the market ``as_of``, or the corpus
-        # publication date the host recorded. A declared value would let a
-        # filename guess or a range endpoint become the packaged date (F04), so
-        # it is dropped rather than carried as a fallback.
-        source_time = None
+    # The declared value stays in the request so the digest distinguishes
+    # omitted / explicit ``unknown`` / a concrete date (contracts §7.9). It is
+    # not receipt metadata: ``build_item`` takes the host-recorded date there,
+    # keeping "is this the same request?" separate from "who owns the date?".
 
     return {
         "source_kind": source_kind,
@@ -430,9 +428,14 @@ def build_item(
     label = selection["title"] or material.label
     # A host-derived time wins: the receipt's ``as_of`` is the only defensible
     # point in time, and a model-supplied date must not silently replace it.
-    source_time = (
-        material.source_time if material.source_time is not None else selection["source_time"]
-    )
+    # A receipt without a host date stays ``unknown`` instead of falling back
+    # to the request value, which exists only for idempotency comparison.
+    if selection["source_kind"] in {"corpus_receipt", "market_receipt"}:
+        source_time = material.source_time or "unknown"
+    else:
+        source_time = (
+            material.source_time if material.source_time is not None else selection["source_time"]
+        )
 
     meta: dict[str, Any] = {
         "item_key": key,

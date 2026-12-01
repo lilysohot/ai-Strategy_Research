@@ -22,7 +22,13 @@ from uuid import uuid4
 import pytest
 
 from plugins.corpus.tool_refs import fetch_evidence_ref, publish_fetch_references
-from server.super_link.evidence import SourceMaterial, build_item, normalize_selection
+from server.super_link.evidence import (
+    SourceMaterial,
+    build_item,
+    canonical_request,
+    normalize_selection,
+    request_digest,
+)
 from server.super_link.sources import RunTrees, SourceState, read_source
 
 QUOTE = "2026 年 10 月，公司单季度营业收入同比增长 12.3%。"
@@ -90,11 +96,15 @@ def _receipt_selection(ref: str, **overrides: Any) -> dict[str, Any]:
     return normalize_selection(raw)
 
 
-def test_an_undated_receipt_stays_unknown_and_drops_the_model_date(corpus_run: Path) -> None:
+def test_an_undated_receipt_keeps_the_request_date_but_packs_unknown(
+    corpus_run: Path,
+) -> None:
     ref = _store_written_receipt(corpus_run, {"locator": "p1:u1", "text": QUOTE})
     # The field's own value: a filename-style date the model supplied.
     selection = _receipt_selection(ref, source_time="2026-10-27")
-    assert selection["source_time"] is None
+    # It stays part of the request so the digest can tell the three forms apart
+    # (contracts §7.9), but it never reaches the package metadata.
+    assert selection["source_time"] == "2026-10-27"
 
     material = read_source(selection, _state(corpus_run))
     assert material.source_time == "unknown"
@@ -136,7 +146,47 @@ def test_a_non_publication_basis_is_not_a_date(
     assert material.source_time == "unknown"
 
 
-def test_a_declared_date_on_a_market_receipt_is_dropped() -> None:
+@pytest.mark.parametrize(
+    "published",
+    [
+        "2026-10-27junk",
+        "2026-1-2",
+        "2026-02-30",
+        "20261027",
+        "2026-10-27T00:00:00",
+    ],
+)
+def test_a_malformed_publication_date_stays_unknown(corpus_run: Path, published: str) -> None:
+    """Only a complete ``YYYY-MM-DD`` is a known date; no truncation, no leniency."""
+    ref = _store_recorded_date_receipt(corpus_run, published=published, basis="reviewed_metadata")
+    material = read_source(_receipt_selection(ref), _state(corpus_run))
+    assert material.source_time == "unknown"
+
+
+@pytest.mark.parametrize("source_kind", ["corpus_receipt", "market_receipt"])
+def test_receipt_requests_keep_the_declared_date_for_the_digest(source_kind: str) -> None:
+    """Omitted / ``unknown`` / a date are different request intents (contracts §7.9)."""
+    ref = ("ce:" if source_kind == "corpus_receipt" else "mref:") + "0" * 32
+
+    def digest(**extra: Any) -> str:
+        selection: dict[str, Any] = {
+            "source_kind": source_kind,
+            "ref": ref,
+            "supports": "回执支持正文判断",
+            "material_type": "tool_receipt_fragment",
+        }
+        selection.update(extra)
+        return request_digest(
+            canonical_request(declaration="materials_support", note="", selections=[selection])
+        )
+
+    omitted = digest()
+    unknown = digest(source_time="unknown")
+    dated = digest(source_time="2026-10-27")
+    assert len({omitted, unknown, dated}) == 3
+
+
+def test_a_declared_date_on_a_market_receipt_is_not_metadata() -> None:
     selection = normalize_selection(
         {
             "source_kind": "market_receipt",
@@ -146,7 +196,19 @@ def test_a_declared_date_on_a_market_receipt_is_dropped() -> None:
             "source_time": "2026-10-27",
         }
     )
-    assert selection["source_time"] is None
+    assert selection["source_time"] == "2026-10-27"
+
+    data = b'{"ok": true}'
+    material = SourceMaterial(
+        ref="mref:" + "0" * 32,
+        label="market:get_watch_targets",
+        data=data,
+        attests=("tool_receipt",),
+        source_sha256=hashlib.sha256(data).hexdigest(),
+    )
+    item = build_item(index=0, selection=selection, material=material)
+    assert item.meta["source_time"] == "unknown"
+    assert item.meta["source_time_unknown"] is True
 
 
 def test_other_sources_still_honour_a_declared_date() -> None:

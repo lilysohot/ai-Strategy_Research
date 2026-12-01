@@ -143,6 +143,26 @@ def test_watch_receipt_without_as_of_stays_unknown(tmp_path: Path) -> None:
     assert item.meta["source_time_unknown"] is True
 
 
+@pytest.mark.parametrize(
+    "as_of,expected",
+    [
+        ("2026-11-27T10:00:00+08:00", "2026-11-27"),
+        ("2026-11-27", "2026-11-27"),
+        ("2026-10-27junk", "unknown"),
+        ("2026-1-2T10:00:00", "unknown"),
+        ("10:00:00", "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_as_of_is_parsed_as_a_timestamp_not_truncated(
+    tmp_path: Path, as_of: str | None, expected: str
+) -> None:
+    ref = _ref()
+    _write_receipt(tmp_path, ref, as_of=as_of)
+    material = read_source(_selection(ref), _state(tmp_path))
+    assert material.source_time == expected
+
+
 def test_prefix_and_tool_must_match(tmp_path: Path) -> None:
     mref = _ref("mref")
     _write_receipt(tmp_path, mref, tool="get_watch_targets")
