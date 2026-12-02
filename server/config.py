@@ -64,7 +64,7 @@ class ServerConfig(BaseSettings):
 
     # — HTTP ————————————————————————————————————————————————
     host: str = "0.0.0.0"
-    port: int = 8000
+    port: int = 8001
 
     # Public account creation is opt-in; existing users can always log in.
     registration_enabled: bool = False

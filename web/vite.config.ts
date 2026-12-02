@@ -7,7 +7,7 @@ import { defineConfig } from 'vite'
 // know an absolute origin, and so the SSE stream is same-origin (no CORS
 // preflight on a long-lived GET). Production serves the built assets from
 // Caddy, which reverse-proxies /api to the api container (deploy/Caddyfile).
-const API_TARGET = process.env.VITE_API_PROXY ?? 'http://127.0.0.1:8000'
+const API_TARGET = process.env.VITE_API_PROXY ?? 'http://127.0.0.1:8001'
 
 export default defineConfig({
   plugins: [vue()],
@@ -17,7 +17,7 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
+    port: 4175,
     proxy: {
       // SSE-friendly: no buffering, long timeout. Vite's proxy forwards the
       // stream chunk-by-chunk by default; `ws: false` keeps it a plain HTTP GET.
