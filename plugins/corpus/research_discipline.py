@@ -94,8 +94,8 @@ RESEARCH_DISCIPLINE_ADDENDUM = """\
   研报来凑 evidence（溯源闸只保证「数字出自原文」，不保证「原文适用于该标的」，
   张冠李戴它拦不住）。改为走市场数据路径：
   `market_resolve` 消歧 → `market_quote` 取实时行情与估值（价格实时变化，
-  引用必须带 `as_of` 时点）→ `market_history` 取历史序列做技术面分析
-  （区间 / 均线 / 波动等）。
+  引用必须带 `as_of` 时点）→ 若问题是“近期是否异动/异常”，优先调用
+  `market_index_activity`；其他区间/均线/波动问题再调用 `market_history`。
   此时**你自主发挥的是判断与观点**；技术指标的**数值**必须来自确定性工具并带
   `computed_by`，不得由你自行计算（硬闸②）。
   结论须标注「无研报覆盖，结论基于市场数据与技术面」，`evidence` 如实写市场接口来源。

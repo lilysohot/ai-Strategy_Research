@@ -372,7 +372,7 @@ _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 #: tool and ``wref`` only by the watch snapshot. A shared tool allowlist would
 #: let one authenticate the other.
 _MARKET_TOOLS = {
-    "mref": frozenset({"market_quote", "market_history"}),
+    "mref": frozenset({"market_quote", "market_history", "market_index_activity"}),
     "wref": frozenset({"get_watch_targets"}),
 }
 

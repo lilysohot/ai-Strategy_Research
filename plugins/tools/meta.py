@@ -176,6 +176,9 @@ TOOL_META: dict[str, ToolMeta] = {
     "market_resolve": ToolMeta(is_read_only=True, concurrency_safe=True, timeout=15, category="finance"),
     "market_quote": ToolMeta(is_read_only=True, concurrency_safe=True, timeout=15, category="finance", max_result_chars=0),
     "market_history": ToolMeta(is_read_only=True, concurrency_safe=True, timeout=15, category="finance"),
+    "market_index_activity": ToolMeta(
+        is_read_only=True, concurrency_safe=True, timeout=15, category="finance", max_result_chars=0
+    ),
     "market_financials": ToolMeta(is_read_only=True, concurrency_safe=True, timeout=15, category="finance"),
 
 }

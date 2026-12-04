@@ -135,11 +135,13 @@ def terminal_tool_registry() -> dict[str, Any]:
     # 市场数据（同花顺 fuyao）：只读、无写入、按需拉取。
     from plugins.tools.market_financials import market_financials
     from plugins.tools.market_history import market_history
+    from plugins.tools.market_index_activity import market_index_activity
     from plugins.tools.market_quote import market_quote
     from plugins.tools.market_resolve import market_resolve
     reg.setdefault("market_resolve", market_resolve)
     reg.setdefault("market_quote", market_quote)
     reg.setdefault("market_history", market_history)
+    reg.setdefault("market_index_activity", market_index_activity)
     reg.setdefault("market_financials", market_financials)
     return reg
 
@@ -165,7 +167,7 @@ _READ_ONLY = frozenset({
     "data_coverage",
     # 市场数据（同花顺 fuyao）：只读网络读取，无副作用。
     # 不加进来的话，不带 -y 时每次取数都要人工点确认。
-    "market_resolve", "market_quote", "market_history", "market_financials",
+    "market_resolve", "market_quote", "market_history", "market_index_activity", "market_financials",
 })
 # Tools that mutate the working tree — always confirmed (unless auto-approve)
 # AND journaled (snapshot-before, so the change is diffable + revertable).

@@ -284,7 +284,7 @@ flowchart TD
 
 上述回归使用独立 PostgreSQL 数据库 `frontier_monitor_impl_test`、测试 Redis 与浏览器模拟接口。回归测试见 `tests/test_monitor_longterm.py`、`tests/pg/test_monitor_longterm.py` 和 `web/tests/monitor-longterm.cjs`；随后经用户授权，执行了下述本机部署。
 
-上线需要执行 `uv run alembic -c server/alembic.ini upgrade head`，更新前后端并重启 Web 与监控工作进程。部署环境如显式设置 `SERVER_MONITOR_SESSION_LIMIT=1`，需调整为 `3`；保持 `SERVER_MONITOR_POLL_SECONDS=900`，并保留行情有效性和在线租约配置。Agent 工具通道依赖 Linux abstract Unix socket，需沿用当前 Web worker 的共享网络命名空间。
+上线需要执行 `uv run --group web alembic -c server/alembic.ini upgrade head`，更新前后端并重启 Web 与监控工作进程。部署环境如显式设置 `SERVER_MONITOR_SESSION_LIMIT=1`，需调整为 `3`；保持 `SERVER_MONITOR_POLL_SECONDS=900`，并保留行情有效性和在线租约配置。Agent 工具通道依赖 Linux abstract Unix socket，需沿用当前 Web worker 的共享网络命名空间。
 
 用户在会话监控面板开启「允许 Agent 自动维护监控」后，后续研究分析即可写入目标。现有规则不会自动重新激活；新建规则默认使用 `continuous`，也可明确选择 `crossing`。编辑保留原模式，只有明确选择才转换。
 

@@ -10,6 +10,10 @@ StartLimitBurst=3
 [Service]
 Type=simple
 WorkingDirectory=/home/administrator/FrontierAgent
+# Before enabling this unit, run from WSL:
+#   uv sync --frozen --group web
+# The Web API depends on the separate `web` dependency group; the base TUI sync
+# intentionally does not install FastAPI/SQLAlchemy.
 ExecStart=/home/administrator/FrontierAgent/.venv/bin/uvicorn server.app:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 10
 Restart=on-failure
 RestartSec=5

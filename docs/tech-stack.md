@@ -402,7 +402,7 @@ Available tools: bash, download_file, glob_search, grep_search, recover_result, 
 |---|---|---|
 | `default` → `simple` | web_search, web_fetch, bash, download_file, grep_search, glob_search, recover_result | ❌ **无 `read_file` / `create_file`** |
 | `benchmark`（别名 `keep5`） | 同上 | ❌ 同上 |
-| `tui` | Web/文件工具 + `position_sizing` / `strategy_lint` + `corpus_*` + `data_coverage` + 四个 `market_*` 工具 | ✅ |
+| `tui` | Web/文件工具 + `position_sizing` / `strategy_lint` + `corpus_*` + `data_coverage` + `market_*` 工具（含确定性异动分析） | ✅ |
 
 **PR-WB-03/04（附件与产物）在 `default`/`benchmark` 下不成立。** 二选一，均无需改上游文件：
 
@@ -427,7 +427,7 @@ PROFILE_OVERRIDES = {
             "read_file", "create_file", "recover_result",
             "position_sizing", "strategy_lint", "corpus_search", "corpus_fetch",
             "data_coverage", "market_resolve", "market_quote", "market_history",
-            "market_financials",
+            "market_index_activity", "market_financials",
         ],
         "fs_mode": True,          # 否则模型不知道 /workspace /outputs /inputs 约定
         "thinking_format": "tag",  # 显式声明，不依赖 model_registry.yaml 对未知模型的推断

@@ -32,6 +32,7 @@ from plugins.tools.investment_context import (
 from plugins.tools.investment_input_request import request_investment_input
 from plugins.tools.market_financials import market_financials
 from plugins.tools.market_history import market_history
+from plugins.tools.market_index_activity import market_index_activity
 from plugins.tools.market_quote import market_quote
 from plugins.tools.market_resolve import market_resolve
 from plugins.tools.position_sizing import position_sizing
@@ -106,6 +107,7 @@ _BUILTIN_TOOLS: list[Tool] = [
     market_resolve,
     market_quote,
     market_history,
+    market_index_activity,
     market_financials,
     file_editor_view,
     file_editor_create,

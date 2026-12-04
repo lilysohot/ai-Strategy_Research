@@ -65,7 +65,7 @@ def _record(book: MarketEvidence, tool: str, payload: dict[str, Any]) -> str:
         for r in rows
         if r.get("thscode") or r.get("symbol")
     }
-    if tool == "market_history" and rows and payload.get("thscode"):
+    if tool in {"market_history", "market_index_activity"} and payload.get("thscode"):
         symbols.add(str(payload["thscode"]))
     receipt = {
         "ref": ref,

@@ -150,7 +150,7 @@ run_agent_loop(system_prompt, user_message, llm, tools, config, observers, …)
 
 ### 3.5 agent_team 内置投研/市场工具（allowlist 内，按 profile 可见）
 
-`position_sizing`、`strategy_lint`（投研内核，纯函数）、`corpus_search`、`corpus_fetch`（语料检索）、`data_coverage`（数据源覆盖度）、`market_resolve`/`market_quote`/`market_history`/`market_financials`（同花顺市场数据，只读，未配置 key 时返回 `ok=false`，不影响其他工具）、`view_image`、`run_python_code`、`submit_report` 等。
+`position_sizing`、`strategy_lint`（投研内核，纯函数）、`corpus_search`、`corpus_fetch`（语料检索）、`data_coverage`（数据源覆盖度）、`market_resolve`/`market_quote`/`market_history`/`market_index_activity`/`market_financials`（同花顺市场数据，只读，未配置 key 时返回 `ok=false`，不影响其他工具）、`view_image`、`run_python_code`、`submit_report` 等。
 
 ---
 
@@ -300,6 +300,7 @@ Scheduler 标记 COMPLETED
 | **结构化侧（同花顺）** | `market_resolve` | `@tool`（只读） | 标的消歧：名称/代码/完整 thscode → 唯一 `thscode`（**一切取数前置步骤**，数据端点不接受纯代码） |
 | | `market_quote` | `@tool`（只读） | 实时行情快照 + 估值，带 `as_of` 时点与规范 `quote_text` |
 | | `market_history` | `@tool`（只读） | 历史日 K 线（默认截断行数，禁止一次塞十年），标注复权口径 |
+| | `market_index_activity` | `@tool`（只读、确定性计算） | 在数据层计算近期趋势与收盘价/振幅/成交量异动；无事件仅返回结论摘要，数据不足返回 `not_computable` |
 | | `market_financials` | `@tool`（只读） | 财务三表/指标，每条带 `period_end_ms` 与 `report_date_ms`（防前视偏差） |
 | **投研内核** | `position_sizing` | `@tool`（确定性纯函数） | 单笔仓位计算；返回恒带 `computed_by="position_sizing@v1"`（硬闸②依据） |
 | | `strategy_lint` | `@tool`（纯函数，无 IO） | 在线校验策略卡：10 ERROR + 4 WARN，含 evidence 溯源校验；返回 `passed` + `checked_by` |
@@ -340,7 +341,8 @@ L3' Transport（HTTP 治理）超时 · 退避重试 · 并发上限 · 熔断 �
         ▼
 ③ 市场数据路径（无研报或需对照现实）
    market_resolve（消歧→thscode） → market_quote（实时快照+估值，带 as_of）
-        → market_history（区间/均线/波动） → market_financials（财报，防前视偏差）
+        → market_history（原始序列） → market_index_activity（确定性趋势/异动摘要）
+        → market_financials（财报，防前视偏差）
         │ 引用的数字原样取自 quote_text；行情口径（unit/currency/adjust）随数字走
         ▼
 ④ 仓位计算
@@ -379,19 +381,20 @@ L3' Transport（HTTP 治理）超时 · 退避重试 · 并发上限 · 熔断 �
 | `market_resolve` | `query`、`limit` | 标的消歧 | `thscode`+名称；多义列候选（`ambiguous`）；找不到给 `next` |
 | `market_quote` | `thscode` | 实时快照+估值 | `as_of_ms/as_of/age` + `quote_text`（口径随行）+ `caveats` |
 | `market_history` | `thscode,start,end,adjust` | 日 K 线 | OHLC 序列（行数截断）+ 复权口径标注 |
+| `market_index_activity` | `query,window_days,recent_days,baseline_days,adjust` | 指数近期异动判断 | `status`（`no_event`/`events`/`not_computable`）+ 趋势摘要；仅异常日返回必要证据 |
 | `market_financials` | `thscode,statement,period,limit` | 财报 | 三表/指标，带 `report_date_ms`（防前视偏差） |
 | `position_sizing` | 资金/风险%/区间/止损/lot | 仓位计算 | `shares/amount/weight_pct/risk_per_share/constrained_by/computed_by` |
 | `strategy_lint` | JSON 字符串（策略卡） | 在线校验 | `passed/errors/warnings/checked_by` |
 
-> 四个 market 工具统一返回 `{ok, ..., as_of, quote_text, caveats, hint}`；失败时 `ok=false` +
+> market 取数工具统一返回 `{ok, ...}`；行情/财务工具按各自口径附带 `as_of`、`quote_text`、`caveats` 或趋势摘要；失败时 `ok=false` +
 > `reason` + `request_id` + `next`（**可执行的下一步**，绝不用估算值顶替，绝不抛异常打断 ReAct）。
 
 **接线点（工具如何被工作流加载）**：
 
 - `stateful-react-agent` 的 `tui.yaml`：`agent.agent_tools` 同时列出
-  `position_sizing, strategy_lint, corpus_search, corpus_fetch, data_coverage, market_resolve, market_quote, market_history, market_financials`（**这才是 `--mode react` 实际绑定工具之处**；apodex 的 `react.yaml` 仅选 workflow + workflow_profile）。
+  `position_sizing, strategy_lint, corpus_search, corpus_fetch, data_coverage, market_resolve, market_quote, market_history, market_index_activity, market_financials`（**这才是 `--mode react` 实际绑定工具之处**；apodex 的 `react.yaml` 仅选 workflow + workflow_profile）。
 - 新增一个工具须改齐 **6–7 处**：`plugins/tools/__init__.py`（导入 + `_BUILTIN_TOOLS` allowlist）、`plugins/tools/meta.py`（`TOOL_META`：`is_read_only=True`、`category="finance"`、`timeout`、行数不截断）、`apodex/agent_tools.py`（注册 + `_READ_ONLY`）、`apodex/profiles/react.yaml`、`workflows/stateful_react_agent/profiles/tui.yaml` 的 `agent_tools`。漏改则工具不可见或每次调用都要人工确认。
-- `MARKET_ENABLED`（默认 `true`）总开关：关闭/缺 `THS_API_KEY` 时四个 market 工具恒定 `ok=false`，核心流程退化为未接入形态（corpus + 投研内核仍可用）。
+- `MARKET_ENABLED`（默认 `true`）总开关：关闭/缺 `THS_API_KEY` 时 market 工具恒定 `ok=false`，核心流程退化为未接入形态（corpus + 投研内核仍可用）。
 
 ### 6.6 三硬闸（验收底线，机械可验证）
 

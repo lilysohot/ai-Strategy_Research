@@ -642,6 +642,7 @@ RECOVERY_ALLOWED_TOOLS = frozenset(
         "web_fetch_aligned",
         "market_quote",
         "market_history",
+        "market_index_activity",
         "market_financials",
         "market_resolve",
         "research_history",

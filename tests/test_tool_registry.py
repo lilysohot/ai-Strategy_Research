@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "investment_strategy_lint",
     "market_financials",
     "market_history",
+    "market_index_activity",
     "market_quote",
     "market_resolve",
     "position_sizing",
@@ -147,6 +148,7 @@ MARKET_TOOLS = (
     "market_resolve",
     "market_quote",
     "market_history",
+    "market_index_activity",
     "market_financials",
 )
 

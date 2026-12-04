@@ -223,10 +223,13 @@ uv run python scripts/run_retention.py plan --manifest <manifest.json> --keep-da
 ## 离线/无 Docker 环境
 
 本目录的镜像构建与编排需要 Docker。若环境没有 Docker daemon，可直接在宿主
-运行 API（功能等价，但**不具备 OS 级沙箱隔离**）：
+运行 API（功能等价，但**不具备 OS 级沙箱隔离**）。以下命令必须在 WSL Ubuntu
+终端执行；项目的 `.venv` 是 Linux 环境，不能从 Windows PowerShell 管理：
 
 ```bash
-uv run uvicorn server.app:app --host 0.0.0.0 --port 8000
+# Web API 依赖是独立的 dependency group；基础 `uv sync` 不会安装它。
+uv sync --frozen --group web
+uv run --group web uvicorn server.app:app --host 0.0.0.0 --port 8000
 ```
 
 前端开发态：

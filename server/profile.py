@@ -35,6 +35,7 @@ MARKET_TOOL_NAMES = [
     "market_resolve",
     "market_quote",
     "market_history",
+    "market_index_activity",
     "market_financials",
 ]
 
@@ -154,6 +155,9 @@ INPUT_REQUEST_POLICY = """INPUT REQUEST POLICY:
   provisional bar in daily averages, moving averages, completed-day returns or volume comparisons. A touch
   of support in a provisional bar does not prove that support held or that a candle pattern completed.
   Label intraday analysis with retrieved_at/as_of; a snapshot cannot be described as a final close.
+- For recent index anomaly questions, prefer market_index_activity. Treat its status as authoritative:
+  `no_event` means the deterministic checks found no rule event, `events` includes only the event-day
+  evidence, and `not_computable` means do not infer either presence or absence of an anomaly.
 - For a current index trend question, market observations are sufficient. Search the corpus only when the
   user asks for published views or the market observations cannot answer the question.
 - Keep the answer scoped to the user's question. A bound investment plan does not by itself authorize adding
