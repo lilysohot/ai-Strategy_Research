@@ -11,7 +11,7 @@ before the ``ToolResult`` is built (``tool_exec.py:243-247``), so for those the
 recorded body is already a preview. Only the site-3 cut — the post-processor at
 ``agent_loop.py:762``, applied after ``notify_tool_result`` — leaves the
 trajectory holding something the model cannot see. See
-docs/context-offloading-followups.md item 8.
+docs/legacy/framework/context-offloading-followups.md item 8.
 """
 
 from __future__ import annotations

@@ -191,4 +191,4 @@ server/*.db
 .scratch/**/*.log
 .scratch/**/*.pid
 .scratch/**/live/
-docs/spec/
+docs/legacy/web/spec/

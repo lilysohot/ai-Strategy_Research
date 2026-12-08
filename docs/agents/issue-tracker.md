@@ -2,6 +2,18 @@
 
 Issues and specs for this repo live as markdown files in `.scratch/`.
 
+## New versus legacy work
+
+Use [the Agent entry](README.md) to select the documentation scope. Pi product
+requirements live in `docs/refactor/prd/pi-research/`; their existing specs and
+slice plan stay in `.scratch/pi-research*/`. Legacy requirements and plans live
+in `docs/legacy/`, with their existing `.scratch/<feature-slug>/` locations
+unchanged. Link tickets to the relevant requirement and acceptance IDs.
+
+Moving a document does not publish a ticket or make an older spec current.
+For Pi work, check the PRD's latest user-confirmation priority and the spec's
+version before treating it as an implementation contract.
+
 ## Conventions
 
 - One feature per directory: `.scratch/<feature-slug>/`

@@ -1,51 +1,34 @@
 # Domain Docs
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+Read the [Agent documentation entry](README.md) to select the new Pi refactor or
+the existing system before interpreting domain terms.
 
-## Before exploring, read these
+## Read the relevant vocabulary and decisions
 
-- **`CONTEXT.md`** at the repo root, or
-- **`CONTEXT-MAP.md`** at the repo root if it exists: it points at one `CONTEXT.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- [CONTEXT.md](../../CONTEXT.md) remains the repository's glossary. Its first
+  section defines the new research runtime; later sections retain legacy
+  workbench meanings. Use the section matching the task, especially for Run,
+  Strategy Version, Strategy Card, and account snapshots.
+- [Pi requirements](../refactor/prd/pi-research/README.md) own new product
+  behavior and source priority. [Legacy documentation](../legacy/README.md)
+  describes the existing system and its historical contracts.
+- Pi decisions live in `docs/refactor/adr/`. Read the applicable ADR and its
+  status: [data authority](../refactor/adr/0001-research-data-authority.md) is
+  proposed; [manual threshold stop authority](../refactor/adr/0002-threshold-manual-stop-authority.md)
+  is accepted as a business boundary, not an implementation acceptance record.
 
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
+## Maintain the domain model
 
-## File structure
+Use the glossary's vocabulary in issues, specs, code explanations, and tests.
+Keep business definitions in `CONTEXT.md`; requirements, implementation details,
+and scheduling belong in their corresponding documents. A same-named legacy
+concept does not automatically constrain the new product.
 
-Single-context repo (most repos):
+When a term is missing, check the relevant PRD and user confirmations before
+proposing a definition. When a proposal conflicts with an ADR, identify that ADR
+and explain the conflict explicitly; update its status only with supporting
+evidence. Directory reorganization does not accept or supersede a decision.
 
-```
-/
-├── CONTEXT.md
-├── docs/adr/
-│   ├── 0001-event-sourced-orders.md
-│   └── 0002-postgres-for-write-model.md
-└── src/
-```
-
-Multi-context repo (presence of `CONTEXT-MAP.md` at the root):
-
-```
-/
-├── CONTEXT-MAP.md
-├── docs/adr/                          ← system-wide decisions
-└── src/
-    ├── ordering/
-    │   ├── CONTEXT.md
-    │   └── docs/adr/                  ← context-specific decisions
-    └── billing/
-        ├── CONTEXT.md
-        └── docs/adr/
-```
-
-## Use the glossary's vocabulary
-
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `CONTEXT.md`. Don't drift to synonyms the glossary explicitly avoids.
-
-If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
-
-## Flag ADR conflicts
-
-If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
-
-> _Contradicts ADR-0007 (event-sourced orders), but worth reopening because…_
+Keep specs and tickets in `.scratch/<feature-slug>/` as described in
+[the issue tracker rules](issue-tracker.md). The glossary and ADR locations above
+are the actual repository layout, not a template for adding another context tree.

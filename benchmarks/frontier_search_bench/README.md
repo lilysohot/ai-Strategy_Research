@@ -18,7 +18,7 @@ eval scripts consume the **unified JSON** interface below. FrontierAgent's
 collection adapter lives in
 [`../public/families/frontier_search.py`](../public/families/frontier_search.py),
 and the complete collect/export/score workflow is documented in
-[`../../docs/eval-frontier-search.md`](../../docs/eval-frontier-search.md).
+[`../../docs/eval-frontier-search.md`](../../docs/legacy/framework/eval-frontier-search.md).
 
 **Query file** (`queries/verifiable.json`, 41 items) — each entry looks like:
 

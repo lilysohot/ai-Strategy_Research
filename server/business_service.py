@@ -1,7 +1,7 @@
 """统一业务写入服务（DATA-03 / PR-BIZ-02/04）。
 
 表单、聊天命令和 JSON/multipart 提交共用这一层；它是归属、真实输入准入、版本、
-幂等和审计的强制方。契约见 docs/design/web-business-data-contract.md。
+幂等和审计的强制方。契约见 docs/legacy/web/design/web-business-data-contract.md。
 
 三条不可协商的规则：
 

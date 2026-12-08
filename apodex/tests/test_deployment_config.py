@@ -307,12 +307,12 @@ def test_publish_workflow_uses_canonical_image_and_runtime_smoke() -> None:
 
 
 def test_user_docs_use_the_published_registry_name() -> None:
-    # The container recipes live in docs/install/docker.md; the README links to it
+    # The container recipes live in docs/legacy/framework/install/docker.md; the README links to it
     # rather than repeating them.
-    paths = [ROOT / "docs/install/docker.md", ROOT / "compose.yaml"]
+    paths = [ROOT / "docs/legacy/framework/install/docker.md", ROOT / "compose.yaml"]
 
     assert all(IMAGE in path.read_text(encoding="utf-8") for path in paths)
-    assert "docs/install/docker.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "docs/legacy/framework/install/docker.md" in (ROOT / "README.md").read_text(encoding="utf-8")
 
     # The hyphenated spelling is not the published name and must appear nowhere.
     for path in [*paths, ROOT / "README.md"]:
@@ -320,7 +320,7 @@ def test_user_docs_use_the_published_registry_name() -> None:
 
 
 def test_gpu_docs_link_to_the_official_nvidia_toolkit_installation() -> None:
-    guide = ROOT / "docs/install/linux-nvidia.md"
+    guide = ROOT / "docs/legacy/framework/install/linux-nvidia.md"
     assert guide.is_file()
     text = guide.read_text(encoding="utf-8")
 
@@ -335,4 +335,4 @@ def test_gpu_docs_link_to_the_official_nvidia_toolkit_installation() -> None:
     assert "capability" in text.lower()
 
     # The README is an overview, so what it must carry is the route to this guide.
-    assert "docs/install/linux-nvidia.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "docs/legacy/framework/install/linux-nvidia.md" in (ROOT / "README.md").read_text(encoding="utf-8")

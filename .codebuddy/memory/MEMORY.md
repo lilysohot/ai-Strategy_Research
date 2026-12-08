@@ -1,6 +1,7 @@
 # MEMORY（跨会话长期事实）
 
-真源 = `docs/plan/claims-market-closed-loop-plan.md` + `docs/plan/corpus-ingestion-rebuild-tasks.md`。
+文档分流（2026-12-08）：新 Pi 投研重构先读 `docs/refactor/README.md` 与 `docs/refactor/prd/pi-research/README.md`；旧系统维护先读 `docs/legacy/README.md`；共用 Agent 规则见 `docs/agents/README.md`。
+以下记忆与冻结链约定属于旧语料工作线，其进度真源 = `docs/legacy/data/plan/claims-market-closed-loop-plan.md` + `docs/legacy/data/plan/corpus-ingestion-rebuild-tasks.md`，不替代新 Pi 需求。历史环境和状态按记录日期核实。
 本文件 = **稳定约定 + 状态索引**；实测数字与流程细节见 `.codebuddy/memory/2026-09-*.md` 与各 audit 目录。压缩整理：2026-09-29。
 
 ## 0. 判定纪律（U 偏好）

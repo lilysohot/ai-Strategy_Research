@@ -21,5 +21,5 @@ uv run python -m benchmarks.public.runner.run_subprocess \
 ```
 
 See the [benchmark registry](../README.md) and
-[evaluation guide](../../docs/eval.md) for dataset setup, all benchmark keys,
+[evaluation guide](../../docs/legacy/framework/eval.md) for dataset setup, all benchmark keys,
 FrontierSearchBench scoring, and extension instructions.

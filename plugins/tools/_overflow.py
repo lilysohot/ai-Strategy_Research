@@ -185,7 +185,7 @@ def _truncation_mode(tool_name: str = "") -> str:
     budget spends half of it on them instead of on more good hits. The first live
     A/B was run on a search benchmark and found no accuracy difference in either
     direction, which is consistent with the two effects cancelling — see
-    docs/tool-result-truncation-ab.md.
+    docs/legacy/framework/tool-result-truncation-ab.md.
     """
     from frontier_agent.infra.config import get_config
 

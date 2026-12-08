@@ -2,8 +2,22 @@
 
 Guidance for coding agents operating in this repository. It complements (and does
 not replace) [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md),
-[docs/README.md](docs/README.md), and [docs/framework.md](docs/framework.md).
+[docs/README.md](docs/README.md), and [framework architecture](docs/legacy/framework/framework.md).
 Python ≥ 3.12, dependency manager is **uv** (never pip-install into the repo).
+
+## Documentation scope: Pi refactor versus existing system
+
+For Pi replacement, new research behavior, or migration work, start at
+[docs/refactor/README.md](docs/refactor/README.md) and follow the current PRD's
+user-confirmation priority and AI handoff. For existing-system maintenance, use
+[docs/legacy/README.md](docs/legacy/README.md); the architecture and commands below
+describe that existing implementation, not a completed Pi integration.
+
+[docs/agents/README.md](docs/agents/README.md) owns reading and update rules.
+Keep new and legacy meanings distinct in `CONTEXT.md`; read applicable Pi ADRs
+under `docs/refactor/adr/` with their individual statuses. Specs and tickets stay
+in `.scratch/<feature-slug>/`. Moving documentation does not change approval,
+verification, deployment, or retirement status.
 
 ## Environment setup
 
@@ -64,7 +78,7 @@ uv run python -m benchmarks.public.runner.run_subprocess \
 ```
 
 **FrontierSearchBench.** Three separate steps with an external scorer — see
-[docs/eval-frontier-search.md](docs/eval-frontier-search.md). Collection must run
+[docs/eval-frontier-search.md](docs/legacy/framework/eval-frontier-search.md). Collection must run
 behind an OS-level read boundary that hides
 `benchmarks/frontier_search_bench/eval/`, or the run is invalid.
 ```bash
@@ -207,7 +221,7 @@ directory, which is why they differ from the sandbox-backed variants.
 
 Run artifacts land under `<cwd>/.apodex/runs/<session-id>/` with `session.json`,
 `trace.jsonl`, `engine.log`, `trajectories/`, `workspace/`, and `outputs/`; see
-[docs/run-artifacts.md](docs/run-artifacts.md).
+[docs/run-artifacts.md](docs/legacy/framework/run-artifacts.md).
 
 ### Benchmark layer
 
@@ -260,4 +274,5 @@ Five canonical triage roles with default label strings (needs-triage, needs-info
 
 ### Domain docs
 
-Single-context: `CONTEXT.md` at repo root + `docs/adr/`. See `docs/agents/domain.md`.
+Read `CONTEXT.md` for the task's new or legacy vocabulary, and `docs/refactor/adr/`
+for Pi decisions. See [domain reading rules](docs/agents/domain.md).

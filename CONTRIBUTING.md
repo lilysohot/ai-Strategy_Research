@@ -48,7 +48,7 @@ Linux uses the workspace-local native runtime for that command. Pass `--bwrap` o
 deliberately uses the real home directory and host caches as well.
 
 To build and run the container image, see
-[Run FrontierAgent in Docker](docs/install/docker.md#build-from-the-current-checkout).
+[Run FrontierAgent in Docker](docs/legacy/framework/install/docker.md#build-from-the-current-checkout).
 
 ### Running Tests
 

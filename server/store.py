@@ -302,7 +302,7 @@ class ControlRecord(Base):
 # ——— 业务资料对象（DATA-02 / PR-DATA-13 / PR-BIZ-01） ——————————————————————
 #
 # 这一组表是“用户业务事实”的真源：账户、研究所属计划、手工持仓/成交、策略版本
-# 和研究绑定。契约见 docs/design/web-business-data-contract.md，约束要点：
+# 和研究绑定。契约见 docs/legacy/web/design/web-business-data-contract.md，约束要点：
 #   * 金额/价格/数量用精确数值；缺失是 NULL，绝不用 0 冒充（AC-03/26）；
 #   * 版本行只追加、不修改：每次变更写一个新的 ``revision`` 行，当前表只做指针；
 #   * 计划必须且只能属于一个研究；主计划只能从该研究自己的计划集合中选（AC-01）；

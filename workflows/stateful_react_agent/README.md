@@ -164,7 +164,7 @@ requests deliverables.
 `SANDBOX_BACKEND=auto` selects bubblewrap when available and otherwise fails with
 setup guidance. `bwrap` requires Linux user namespaces. `container` is only safe
 when FrontierAgent already runs inside an isolated task container; it must not be
-used as an unisolated host fallback. See [framework sandboxing](../../docs/framework.md#sandboxing).
+used as an unisolated host fallback. See [framework sandboxing](../../docs/legacy/framework/framework.md#sandboxing).
 
 Set `REACT_NO_WEB=1` to remove web tools and `BASH_ALLOWLIST_MODE` to override the
 profile's shell command policy. Authorization and sandbox failures are fail-closed.

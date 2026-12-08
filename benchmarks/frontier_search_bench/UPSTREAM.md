@@ -8,10 +8,10 @@ Keep FrontierAgent-specific collection adapters outside this directory when
 possible. The adapter in
 [`../public/families/frontier_search.py`](../public/families/frontier_search.py)
 feeds the shared subprocess runner, while
-[`../../docs/eval-frontier-search.md`](../../docs/eval-frontier-search.md) owns
+[`../../docs/eval-frontier-search.md`](../../docs/legacy/framework/eval-frontier-search.md) owns
 the collect/export/score workflow.
 
 The official scorers contain ground truth. Do not expose this directory to the
 agent process during a scored collection run; see the
-[FrontierSearchBench evaluation guide](../../docs/eval-frontier-search.md) for
+[FrontierSearchBench evaluation guide](../../docs/legacy/framework/eval-frontier-search.md) for
 the isolation requirement.

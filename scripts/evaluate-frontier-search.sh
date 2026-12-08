@@ -6,7 +6,7 @@ run_dir="./results/$(date +%F)_frontier_search"
 # The bundled scorer tree holds this benchmark's ground truth (standard_answer
 # .json plus reference answers in each extract.py). Collecting answers from a
 # checkout where the agent can read those files invalidates the score. See
-# docs/eval-frontier-search.md for the isolation options.
+# docs/legacy/framework/eval-frontier-search.md for the isolation options.
 if [[ -d benchmarks/frontier_search_bench/eval ]] && \
    [[ "${FRONTIER_SEARCH_ALLOW_UNISOLATED:-}" != "1" ]]; then
   cat >&2 <<'EOF'
@@ -17,7 +17,7 @@ ERROR: benchmarks/frontier_search_bench/eval/ is readable from this checkout.
 
   This wrapper cannot attest that a later Docker or bubblewrap boundary denies
   access to that tree. Either run the collection/export commands from
-  docs/eval-frontier-search.md directly inside a verified sandbox, or run this
+  docs/legacy/framework/eval-frontier-search.md directly inside a verified sandbox, or run this
   wrapper from a checkout/image that excludes
   benchmarks/frontier_search_bench/eval/.
 

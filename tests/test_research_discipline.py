@@ -14,7 +14,7 @@ from apodex.profiles import _resolve_addendum, get_profile
 from plugins.corpus.research_discipline import RESEARCH_DISCIPLINE_ADDENDUM
 
 # 纪律文本必须覆盖的要点。改动提示词时这里会先红，提醒同步
-# docs/p0-implementation-spec.md §3.5。
+# docs/legacy/data/p0-implementation-spec.md §3.5。
 _REQUIRED_MENTIONS = (
     "position_sizing",   # 算术纪律
     "strategy_lint",     # 落卡前校验

@@ -38,7 +38,7 @@ $EDITOR .env.sglang
 
 For a provider-owned GPU container without nested Docker, use the same env file
 with `scripts/run-sglang-native.py`; follow the
-[native SGLang guide](../../docs/install/linux-nvidia-native.md).
+[native SGLang guide](../../docs/legacy/framework/install/linux-nvidia-native.md).
 
 Do not commit `.env.sglang`. It may contain `HF_TOKEN` and web-tool credentials.
 The example files intentionally contain no secrets.
@@ -189,6 +189,6 @@ python -m sglang.launch_server --help
 ```
 
 For end-to-end setup and troubleshooting, see
-[Linux NVIDIA + Docker](../../docs/install/linux-nvidia.md),
-[Linux NVIDIA native](../../docs/install/linux-nvidia-native.md), and the
-[GPU compatibility matrix](../../docs/install/gpu-compatibility.md).
+[Linux NVIDIA + Docker](../../docs/legacy/framework/install/linux-nvidia.md),
+[Linux NVIDIA native](../../docs/legacy/framework/install/linux-nvidia-native.md), and the
+[GPU compatibility matrix](../../docs/legacy/framework/install/gpu-compatibility.md).

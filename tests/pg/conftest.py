@@ -17,7 +17,7 @@ environment plan calls out explicitly: a second process reconciles orphan runs
 by scanning ``queued/running`` rows and cannot see the first process' handles.
 The name guard is what keeps that from happening by accident.
 
-Usage (see docs/plan/web-business-data-env-baseline.md §4 for the registration
+Usage (see docs/legacy/web/plan/web-business-data-env-baseline.md §4 for the registration
 steps — creating the database and role is an operator action, not a test one)::
 
     PG_INTEGRATION=1 \

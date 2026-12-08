@@ -1,6 +1,6 @@
 """A4 消费账本与结论证据校验测试（offered/requested/fetched/delivered + 两类完整性）。
 
-覆盖 docs/data_clean_dos/01-table-recovery.md §2 的「消费判定」与「结论证据」两类场景：
+覆盖 docs/legacy/data/data_clean_dos/01-table-recovery.md §2 的「消费判定」与「结论证据」两类场景：
 服务取回但后处理截断、只读部分片段、显式跳过、范围缩小；正文已有有效证据、
 缺单位／期间／脚注、表头错配；以及「缺清单只能标 draft」「模型自报 complete 不采信」。
 """

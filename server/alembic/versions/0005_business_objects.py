@@ -10,7 +10,7 @@ source of truth, and nothing could tell "the user said 8 万" from "the report
 assumed 8 万". This creates the tables that hold them as typed, versioned rows.
 
 Design points that are load-bearing (see
-docs/design/web-business-data-contract.md):
+docs/legacy/web/design/web-business-data-contract.md):
 
 * **Exact numerics.** Money, price and quantity are ``NUMERIC(30,10)`` and
   ratios ``NUMERIC(20,10)`` — never float, because a float cannot represent a

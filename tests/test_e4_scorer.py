@@ -1,6 +1,6 @@
 """E4 分层评分器纯函数测试。
 
-覆盖 `docs/data_clean_dos/03-end-to-end-validation.md` §5 E4：判定链路与五类缺陷
+覆盖 `docs/legacy/data/data_clean_dos/03-end-to-end-validation.md` §5 E4：判定链路与五类缺陷
 分类（漏提取 L2／误清洗 L3／漏检索 L5／截断 L7·L8／错用结构 L9）。仅依赖
 ``e4_scorer.py`` 纯函数，不读库、不调模型、不需环境 —— 直接运行。
 """

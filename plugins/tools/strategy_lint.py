@@ -161,7 +161,7 @@ def lint_strategy(
 ) -> dict[str, Any]:
     """校验一张策略卡。纯函数：同样的输入永远给同样的输出。
 
-    规则，与 ``docs/p0-implementation-spec.md`` §3.2 一致：
+    规则，与 ``docs/legacy/data/p0-implementation-spec.md`` §3.2 一致：
 
     ERROR —— 价格关系 / 风险预算区间 / 单票权重 / 失效条件非空 /
              时间窗枚举 / 止损存在 / 最小交易单位 / ``sizing.computed_by`` /

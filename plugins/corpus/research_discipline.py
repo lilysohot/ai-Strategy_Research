@@ -6,7 +6,7 @@
 以及 P1 的 ``EvidenceAuditObserver``。放在一个模块里，改一次三处生效；
 抄进三个文件，则三份纪律迟早会分叉。
 
-内容对应 ``docs/p0-implementation-spec.md`` §3.5。
+内容对应 ``docs/legacy/data/p0-implementation-spec.md`` §3.5。
 """
 
 from __future__ import annotations

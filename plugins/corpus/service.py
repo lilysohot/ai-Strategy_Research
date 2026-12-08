@@ -3,7 +3,7 @@
 这是 P0 验证期「SQLite 直连」的替代收口层。所有 DB 访问经本模块，调用方
 （``corpus_search`` / ``corpus_fetch`` / ``verify`` / ``golden``）一律不直连驱动。
 
-选型依据见 ``docs/plan/data-layer-architecture.md`` v2.0 与 ``docs/plan/pg-migration.md``：
+选型依据见 ``docs/legacy/data/plan/data-layer-architecture.md`` v2.0 与 ``docs/legacy/data/plan/pg-migration.md``：
 - 存储定为 PostgreSQL（你要 host:port + Windows 接入 + 多人 + web 端）
 - 中文全文用 **zhparser**（PG 内置 FTS 无中文分词）
 - 向量用 **pgvector**，但**判据驱动**：当前 FTS Recall@5=100%，无缺口，暂不建列
@@ -16,7 +16,7 @@
 **按 ``doc_id`` 去重** + 时效查询 Recency 偏置。
 **PG 原生没有 BM25**，SQLite 的 ``bm25(fts,0,0,5.0,1.0)`` 由这套组合近似，
 不能想当然认为二者等价——换库后必须重跑黄金集校准。
-五步校准的逐项效果与原理见 ``docs/guide-recall-calibration.md``。
+五步校准的逐项效果与原理见 ``docs/legacy/data/guide-recall-calibration.md``。
 
 另：``blocks.tsv`` / ``documents.title_tsv`` 是 **GENERATED 列**，入库即自动维护，
 不存在「入库忘了建索引导致检索静默失效」这个失败模式（对应 P1 的 A1，见

@@ -1,7 +1,7 @@
 # Benchmarks
 
-[Documentation index](../docs/README.md) ·
-[Evaluation operator guide](../docs/eval.md)
+[Documentation index](../docs/legacy/reference-index.md) ·
+[Evaluation operator guide](../docs/legacy/framework/eval.md)
 
 The benchmark tree has three deliberately separate areas:
 
@@ -20,7 +20,7 @@ The benchmark tree has three deliberately separate areas:
 The public evaluation harness runs one question per Python subprocess. Runs are
 independently reproducible, resumable, and protected from a single hung task by
 a process-level timeout. Use the
-[evaluation guide](../docs/eval.md) for installation, credentials, judge
+[evaluation guide](../docs/legacy/framework/eval.md) for installation, credentials, judge
 preflight, datasets, and result interpretation. This page owns the benchmark
 registry and extension contract.
 
@@ -71,7 +71,7 @@ uv run python -m benchmarks.public.runner.check_progress ./results/browsecomp
 ```
 
 `frontier_search` is collected first and scored after all answers are exported;
-see [FrontierSearchBench evaluation](../docs/eval-frontier-search.md) for its
+see [FrontierSearchBench evaluation](../docs/legacy/framework/eval-frontier-search.md) for its
 three-step workflow and its isolation requirement. Collection results
 intentionally contain `null` accuracy rather than misreporting pending answers as
 wrong.
@@ -79,7 +79,7 @@ wrong.
 ## File benchmark datasets
 
 Dataset files live outside Git. The
-[evaluation guide](../docs/eval.md#file-benchmarks) owns the download commands,
+[evaluation guide](../docs/legacy/framework/eval.md#file-benchmarks) owns the download commands,
 the gated-dataset requirements, and `OFFICEQA_DOC_MODE`; this table records the
 layout each dataset must end up with under the datasets root.
 

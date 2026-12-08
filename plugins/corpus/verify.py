@@ -15,7 +15,7 @@
 - 本模块 —— 离线、给验收看：要么过要么不过，没有 WARN 的余地；
   也不提供「怎么改」的提示，因为它的读者是人不是模型。
 
-三条硬闸对应 ``docs/plan/p0-research-kernel.md`` §2：
+三条硬闸对应 ``docs/legacy/data/plan/p0-research-kernel.md`` §2：
 
 1. **数字可溯源**：每条 evidence 的 quote 能在 source_ref 指向的原文里逐字找到
 2. **算术不出 LLM**：sizing 带 ``computed_by`` 且金额 / 权重可重算复核

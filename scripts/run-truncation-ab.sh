@@ -22,7 +22,7 @@ set -euo pipefail
 # The arm variable. Defaults to the preview shape; set ARM_VAR/ARMS to A/B
 # something else with the same harness (e.g. the per-tool cap:
 # ARM_VAR=TOOL_EXEC_RESULT_MAX_CHARS ARMS="8000 50000"). Read the window
-# interaction in docs/tool-result-truncation-ab.md before changing a cap: a cap
+# interaction in docs/legacy/framework/tool-result-truncation-ab.md before changing a cap: a cap
 # is only meaningful relative to the context window it competes with.
 ARM_VAR="${ARM_VAR:-TOOL_RESULT_TRUNCATION}"
 ARMS="${ARMS:-head middle}"

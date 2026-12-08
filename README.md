@@ -120,10 +120,10 @@ apodex/          terminal CLI/TUI, approvals, sessions, traces, and Docker path
 benchmarks/      public harness plus bundled FrontierSearchBench/FrontierChallenge
 ```
 
-More detail: [framework architecture](docs/framework.md),
+More detail: [framework architecture](docs/legacy/framework/framework.md),
 [Agent Team](workflows/agent_team/README.md), and
 [Stateful ReAct](workflows/stateful_react_agent/README.md). See
-[run artifacts and timestamps](docs/run-artifacts.md) for the on-disk layout.
+[run artifacts and timestamps](docs/legacy/framework/run-artifacts.md) for the on-disk layout.
 
 ## Quick start
 
@@ -169,14 +169,14 @@ Prefer a script that does all of the above? `./scripts/run-macos.sh` and
 `./scripts/run-linux.sh` set up a hosted-endpoint install, and
 `./scripts/run-linux-gpu.sh --install-system-deps --setup-only` prepares a native,
 isolated SGLang environment on a Linux NVIDIA GPU. The step-by-step equivalent is
-the [endpoint quickstart](docs/install/tui-endpoint-quickstart.md)
-([中文教程](docs/install/tui-endpoint-quickstart.zh-CN.md)), which requires neither
+the [endpoint quickstart](docs/legacy/framework/install/tui-endpoint-quickstart.md)
+([中文教程](docs/legacy/framework/install/tui-endpoint-quickstart.zh-CN.md)), which requires neither
 model self-hosting nor Docker.
 
 Local SGLang serving is pinned to reviewed NVIDIA driver / CUDA / SGLang tracks,
 and a mismatch surfaces late as opaque CUDA or Triton kernel errors during model
 load. Confirm your `nvidia-smi` driver against the
-[GPU compatibility matrix](docs/install/gpu-compatibility.md) before choosing an
+[GPU compatibility matrix](docs/legacy/framework/install/gpu-compatibility.md) before choosing an
 image tag or native pin. The GPU helper selects a reviewed userspace track from
 the host driver, but never installs or replaces the driver itself.
 
@@ -185,17 +185,17 @@ the host driver, but never installs or replaces the driver itself.
 The operating system, FrontierAgent runtime, and model runtime are independent
 choices. “NVIDIA” describes the local model service, not how the agent itself
 runs. Unsure which applies to your machine or GPU provider? Start with the
-**[installation chooser](docs/install/README.md)**.
+**[installation chooser](docs/legacy/framework/install/README.md)**.
 
 | Environment | FrontierAgent runtime | Model endpoint | Start here |
 |---|---|---|---|
-| macOS | native or Docker Desktop | hosted or another OpenAI-compatible endpoint | [macOS](docs/install/macos.md) |
-| Linux host/VM | native (default), bubblewrap, or Docker | hosted, native SGLang, or Docker SGLang | [Linux](docs/install/linux.md) |
-| managed Linux GPU container | native inside the provider container | custom GPU image or native SGLang | [GPU platforms](docs/install/gpu-platforms.md) |
-| Windows | WSL2, treated as Linux | hosted or a WSL2-reachable endpoint | [Linux/WSL2](docs/install/linux.md#windows-and-wsl2) |
+| macOS | native or Docker Desktop | hosted or another OpenAI-compatible endpoint | [macOS](docs/legacy/framework/install/macos.md) |
+| Linux host/VM | native (default), bubblewrap, or Docker | hosted, native SGLang, or Docker SGLang | [Linux](docs/legacy/framework/install/linux.md) |
+| managed Linux GPU container | native inside the provider container | custom GPU image or native SGLang | [GPU platforms](docs/legacy/framework/install/gpu-platforms.md) |
+| Windows | WSL2, treated as Linux | hosted or a WSL2-reachable endpoint | [Linux/WSL2](docs/legacy/framework/install/linux.md#windows-and-wsl2) |
 
 Chinese-speaking macOS users can use the
-[macOS 中文安装与一键启动指南](docs/install/macos.zh-CN.md).
+[macOS 中文安装与一键启动指南](docs/legacy/framework/install/macos.zh-CN.md).
 
 ## Containers and local models
 
@@ -207,11 +207,11 @@ cp .env.example .env
 docker compose run --rm agent
 ```
 
-- [Run FrontierAgent in Docker](docs/install/docker.md) — Compose, image
+- [Run FrontierAgent in Docker](docs/legacy/framework/install/docker.md) — Compose, image
   pinning, direct `docker run`, and EC2/ECS deployment.
-- [Docker SGLang on a Linux NVIDIA host](docs/install/linux-nvidia.md) — two
+- [Docker SGLang on a Linux NVIDIA host](docs/legacy/framework/install/linux-nvidia.md) — two
   containers on one network; SGLang owns the GPU.
-- [Native SGLang without nested Docker](docs/install/linux-nvidia-native.md) —
+- [Native SGLang without nested Docker](docs/legacy/framework/install/linux-nvidia-native.md) —
   for managed GPU environments that forbid a nested daemon.
 - [SGLang configuration reference](config/sglang/README.md) — every `.env.sglang`
   variable, token-budget invariants, and tuning order. Production 35B templates
@@ -242,8 +242,8 @@ the next safe turn boundary rather than interrupting the run.
 
 For the four sidebar tabs, previews, approvals, attachments, clipboard support,
 keys, and Agent Team live steering, see the
-[TUI user guide](docs/tui-user-guide.md)
-([中文使用教程](docs/tui-user-guide.zh-CN.md)). The full slash-command, option,
+[TUI user guide](docs/legacy/framework/tui-user-guide.md)
+([中文使用教程](docs/legacy/framework/tui-user-guide.zh-CN.md)). The full slash-command, option,
 and theming reference is [`apodex/README.md`](apodex/README.md).
 
 ## Workflow modes
@@ -273,7 +273,7 @@ sessions add an approval gate on writes, deletion, package installation, and
 risky shell commands; some operations stay denied even with `--yes`; and file
 mutations are journaled so `/revert` can undo them.
 
-Details: [sandboxing and path policy](docs/framework.md#sandboxing),
+Details: [sandboxing and path policy](docs/legacy/framework/framework.md#sandboxing),
 [approval and trace behavior](apodex/README.md#safety), and
 [the security policy](SECURITY.md).
 
@@ -288,14 +288,14 @@ uv run ruff check .
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development environment,
 pre-flight checks, session debugging, and submission process. Building the
 container image is covered in
-[Run FrontierAgent in Docker](docs/install/docker.md#build-from-the-current-checkout).
+[Run FrontierAgent in Docker](docs/legacy/framework/install/docker.md#build-from-the-current-checkout).
 
 ## Benchmark evaluation
 
 The evaluation harness runs each benchmark question in an isolated subprocess,
 supports resumable multi-run experiments, and dispatches benchmark-specific
 deterministic or model-based judges. A minimal smoke run, once the datasets are
-downloaded per [the evaluation guide](docs/eval.md#datasets), is:
+downloaded per [the evaluation guide](docs/legacy/framework/eval.md#datasets), is:
 
 ```bash
 uv sync --extra eval --extra sandbox --extra document-readers
@@ -304,13 +304,13 @@ uv run python -m benchmarks.public.runner.run_subprocess \
   --limit 1 --concurrency 1 --out ./results/smoke
 ```
 
-The [evaluation guide](docs/eval.md) is the canonical operator reference for
+The [evaluation guide](docs/legacy/framework/eval.md) is the canonical operator reference for
 credentials, judge preflight, datasets, file benchmarks, execution, and result
 inspection. The [benchmark registry](benchmarks/README.md) lists dataset keys,
 default pipelines, scoring implementations, and extension points.
 FrontierSearchBench has its own external scorer and an isolation requirement, so
 it is documented separately in
-[FrontierSearchBench evaluation](docs/eval-frontier-search.md).
+[FrontierSearchBench evaluation](docs/legacy/framework/eval-frontier-search.md).
 
 ## Supported benchmarks
 

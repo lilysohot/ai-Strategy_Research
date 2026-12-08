@@ -1,6 +1,6 @@
 <div align="center">
   <picture>
-    <img src="docs/assets/apodex-logo.png" width="30%" alt="Apodex AI">
+    <img src="docs/legacy/framework/assets/tui-demo/apodex-logo.png" width="30%" alt="Apodex AI">
   </picture>
 </div>
 

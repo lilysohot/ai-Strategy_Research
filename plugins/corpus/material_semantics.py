@@ -595,7 +595,7 @@ class _RunPayloadShape:
     stored ``run_id`` would no longer verify.  Keeping the differences in a
     table instead of a growing ``if``/``elif`` chain makes the compatibility
     surface explicit and lets an entry be deleted in one place once no artifact
-    written under that version is still read (see ``docs/run-artifacts.md``).
+    written under that version is still read (see ``docs/legacy/framework/run-artifacts.md``).
     """
 
     # ``relation_candidate_set_id`` was introduced at ``material-semantics-22``;
@@ -791,7 +791,7 @@ _NUMBERED_QUESTION_RE = re.compile(
 # development materials and their regression tests -- i.e. they are overfit to
 # that sample.  They live here so the overfit surface is auditable in one place
 # and can be re-validated or retired as a unit through a freshly frozen
-# development budget (docs/corpus-material-understanding-contract.md, §5-§6);
+# development budget (docs/legacy/data/corpus-material-understanding-contract.md, §5-§6);
 # do not grow them outside that discipline.
 #
 # The cue alternation is consumed by a lookahead, so the order of the cues only

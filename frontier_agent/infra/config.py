@@ -246,7 +246,7 @@ class FrontierAgentConfig(BaseSettings):
     # direction and mildly favoured head on a search-heavy benchmark — which is
     # the case auto routes to head. ``middle`` / ``head`` force one shape on
     # every tool, which is what the A/B arms pin. See
-    # docs/tool-result-truncation-ab.md.
+    # docs/legacy/framework/tool-result-truncation-ab.md.
     tool_result_truncation: str = "auto"  # auto | middle | head
     # Which shape of summary Tier 2 compaction asks for. ``research`` preserves
     # candidates / sources / queries; ``handoff`` preserves exact commands,

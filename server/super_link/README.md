@@ -1,7 +1,7 @@
 # Super-link communication and runtime adapters
 
 This package implements P1 and the first runtime/inspection/queue slice in the
-[communication plan](../../docs/plan/super-link-communication-foundation.md).
+[communication plan](../../docs/legacy/web/plan/super-link-communication-foundation.md).
 It exposes host adapters and an initial independent collaboration page, not an
 A2A endpoint. Importing the package starts no consumers. `SERVER_SUPER_LINK_ENABLED=false`
 is the default: ordinary runs do not query this schema or use these adapters.
